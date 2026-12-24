@@ -51,12 +51,11 @@ for _stream in (sys.stdout, sys.stderr):
 
 REPO = "nico579/gpxsolar"
 VERSION_FILE = "gpxsolar.py"
-# Les tests hors réseau que lance aussi la CI (ci.yml), dans le même ordre.
-# gpxsolar n'a pas de lanceur de suites comme le tests/run_tests.py de
-# lidar2map : trois scripts suffisent.
-TESTS = ("test_gpxsolar.py", "test_dossiers.py", "test_installation.py", "test_amorcage_commun.py",
-         "test_serve_web.py", "test_page_navigateur.py")
 SRC = Path(__file__).resolve().parent
+# Les tests hors réseau, que lance aussi la CI (ci.yml). Tous ceux du dossier :
+# la liste tenue à la main avait oublié test_maj_auto.py. gpxsolar n'a pas de
+# lanceur de suites comme le tests/run_tests.py de lidar2map.
+TESTS = sorted(fichier.name for fichier in SRC.glob("test_*.py"))
 BRANCHE_RELEASE = "main"
 SHA_GIT_RE = re.compile(r"^[0-9a-f]{40}$")
 TAG_RELEASE_RE = re.compile(r"^v\d+\.\d+\.\d+$")

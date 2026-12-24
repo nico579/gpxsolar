@@ -163,9 +163,8 @@ l'ancienne.
 ### Déploiement en une commande : `deploy.py`
 
 Ce dossier de travail est le dépôt GitHub lui-même. `deploy.py` y lance les
-tests hors réseau de la CI (`test_gpxsolar.py`, `test_dossiers.py`,
-`test_installation.py`, `test_serve_web.py`) et `ruff`, commit, pousse sur
-`main` et, avec `--new-tag`, pose le tag
+tests hors réseau de la CI (tous les `test_*.py` du dossier) et `ruff`, commit,
+pousse sur `main` et, avec `--new-tag`, pose le tag
 `v<VERSION>` qui déclenche `release.yml`, dont il suit le build.
 
 ```bash
@@ -265,11 +264,19 @@ bootstrap s'exécute à l'import) ; le source des fonctions est extrait via
 ```bash
 python test_gpxsolar.py     # runner intégré, code de sortie != 0 si échec
 pytest test_gpxsolar.py     # équivalent via pytest
+python test_carte_ombre.py  # le programme entier, sur un terrain fabriqué
 python test_dossiers.py     # dossiers d'état et de sorties (unittest)
 python test_installation.py # ménage de l'ancien lanceur, désinstallation
+python test_maj_auto.py     # mise à jour automatique, côté gpxsolar
 python test_serve_web.py    # interface web : serveur, instances, pont JS
 python test_page_navigateur.py  # la page dans un vrai navigateur (Playwright)
 ```
+
+`test_carte_ombre.py` lance le vrai programme, hors ligne, sur un mur et une
+forêt écrits par le test : l'ombre se calcule à la main, et la carte doit la
+montrer au bon endroit, avec plusieurs blocs et quatre workers. Il éprouve
+aussi le moteur : bloc en échec, arrêt demandé, végétation lue par plusieurs
+threads. C'est le seul test où les noyaux Numba tournent.
 
 `test_serve_web.py` éprouve l'interface web sur un vrai port de la boucle
 locale : pages et routes servies, refus des provenances étrangères, instance
@@ -318,11 +325,8 @@ Valeurs de référence (code de juillet 2026) :
 
 Notes :
 
-- comparer des cartes d'ombre (GeoTIFF) UNIQUEMENT à `--num-workers` égal :
-  l'ordre de remplissage du cache solaire par les workers peut déplacer
-  ~1 pixel d'un run à l'autre ;
-- le CSV de la trace, lui, est déterministe (calcul séquentiel) : toute
-  différence y est réelle ;
+- la carte d'ombre (GeoTIFF) et le CSV sont déterministes, quel que soit
+  `--num-workers` : toute différence est réelle ;
 - si un changement modifie légitimement le témoin (correction du modèle,
   nouveau lissage...), mettre à jour ce tableau dans le même commit.
 

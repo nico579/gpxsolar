@@ -31,9 +31,10 @@ WGS84_A = 6378137.0
 WGS84_F = 1 / 298.257223563
 WGS84_E2 = 2 * WGS84_F - WGS84_F ** 2
 SOLAR_ROUND_SEC = 600
-SOLAR_ROUND_DEG = 2e-3
+SOLAR_ROUND_DEG = 2e-2
 
 _WANTED = {
+    "_milieu_du_pas", "solar_altaz_cached_vec", "_groupes",
     "_bilinear_sample_raster", "adaptive_distances", "equirect_m_vec",
     "get_meters_per_degree_wgs84", "get_meters_per_degree_wgs84_vec",
     "compute_ray_intersections_detailed", "get_sun_blocking_type_vec",
@@ -131,8 +132,65 @@ def test_adaptive_distances_counts():
 
 
 # ---------------------------------------------------------------------------
-# Cache solaire : le pas temporel fait partie de la clé
+# Regroupement par dalle : même résultat que np.unique(axis=0)
 # ---------------------------------------------------------------------------
+
+def test_groupes_comme_np_unique():
+    groupes = _load(_make_ns(), "_groupes")["_groupes"]
+    rng = np.random.default_rng(3)
+    cas = [
+        (rng.integers(-3, 4, 5000), rng.integers(40, 43, 5000)),            # quelques dalles
+        (np.full(100, -7), np.full(100, 12)),                                # une seule
+        (rng.integers(-10 ** 8, 10 ** 8, 500), rng.integers(0, 10 ** 8, 500)),  # dispersées
+        (rng.integers(0, 9, 3000), rng.integers(-5, 5, 3000), rng.integers(0, 90, 3000)),
+        (np.array([np.iinfo(np.int32).min, 900, 901], dtype=np.int32),       # hors projection
+         np.array([np.iinfo(np.int32).min, 6300, 6300], dtype=np.int32)),
+    ]
+    for colonnes in cas:
+        distinctes, inverse = groupes(*colonnes)
+        attendues, rangs = np.unique(np.column_stack(colonnes), axis=0, return_inverse=True)
+        assert np.array_equal(np.column_stack(distinctes), attendues)
+        assert np.array_equal(inverse, rangs.ravel())
+    distinctes, inverse = groupes(np.zeros(0, int), np.zeros(0, int))
+    assert [d.size for d in distinctes] == [0, 0] and inverse.size == 0
+
+
+# ---------------------------------------------------------------------------
+# Cache solaire : le pas temporel fait partie de la clé, et la position est
+# celle de la case, pas celle du premier point vu
+# ---------------------------------------------------------------------------
+
+def _ns_solaire(get_position):
+    from datetime import datetime
+
+    import pytz
+    ns = _make_ns(GET_POSITION=get_position, SOLAR_CACHE={}, datetime=datetime, pytz=pytz)
+    return _load(ns, "_q_time", "_q_coord", "_milieu_du_pas", "_groupes",
+                 "solar_altaz_cached", "solar_altaz_cached_vec")
+
+
+def test_position_solaire_independante_de_l_ordre():
+    from datetime import datetime, timezone
+
+    def position(lat, lon, dtutc):   # (azimut, hauteur) qui trahit l'argument reçu
+        return (lon * 1000.0 + dtutc.timestamp() % 86400, lat * 1000.0)
+
+    lats = np.array([45.001, 45.008, 45.031])   # les deux premiers : même case
+    lons = np.array([6.002, 5.995, 6.004])
+    ts = np.array([1_780_000_207.0, 1_780_000_231.0, 1_780_000_207.0])
+    alts, azs = _ns_solaire(position)["solar_altaz_cached_vec"](lats, lons, ts, step_s=60)
+    alts_inv, azs_inv = _ns_solaire(position)["solar_altaz_cached_vec"](
+        lats[::-1], lons[::-1], ts[::-1], step_s=60)
+    assert np.array_equal(alts, alts_inv[::-1]) and np.array_equal(azs, azs_inv[::-1])
+    assert alts[0] == alts[1] != alts[2]
+    # La version scalaire rend la même chose, et partage le cache.
+    ns = _ns_solaire(position)
+    un = ns["solar_altaz_cached"](45.001, 6.002, datetime.fromtimestamp(ts[0], tz=timezone.utc),
+                                  step_s=60)
+    assert np.allclose(un, (alts[0], azs[0]))
+    ns["solar_altaz_cached_vec"](lats[:1], lons[:1], ts[:1], step_s=60)
+    assert len(ns["SOLAR_CACHE"]) == 1
+
 
 def test_solar_cache_key_includes_step():
     from datetime import datetime, timezone
@@ -142,8 +200,7 @@ def test_solar_cache_key_includes_step():
         calls.append(dtutc)
         return (180.0, 45.0)  # (azimut, hauteur), convention pysolar
 
-    ns = _make_ns(GET_POSITION=fake_get_position, SOLAR_CACHE={})
-    _load(ns, "_q_time", "_q_coord", "solar_altaz_cached")
+    ns = _ns_solaire(fake_get_position)
     f = ns["solar_altaz_cached"]
 
     # Timestamp multiple de 600 s : sans le pas dans la clé, les entrées

@@ -234,8 +234,6 @@ except ImportError:
 # payé au clic "Lancer le calcul". Avec @cache=True les runs suivants
 # rechargent le binaire compilé depuis le cache.
 NUMBA_AVAILABLE = None   # tri-état : None=non tenté, True=loaded, False=indispo
-jit = None
-prange = range  # fallback Python (boucles séquentielles)
 
 
 def _try_load_numba():
@@ -246,25 +244,27 @@ def _try_load_numba():
     _nearest_seg_with_param) et rebind les globales.
     Aux appels suivants : no-op.
     """
-    global NUMBA_AVAILABLE, jit, prange
+    global NUMBA_AVAILABLE
     global wc_to_height, compute_ray_intersections_detailed, _nearest_seg_with_param
 
     if NUMBA_AVAILABLE is not None:
         return NUMBA_AVAILABLE
 
     try:
-        from numba import jit as _jit, prange as _prange
+        from numba import jit as _jit
     except ImportError:
         NUMBA_AVAILABLE = False
         return False
 
-    jit = _jit
-    prange = _prange
     NUMBA_AVAILABLE = True
     logging.info("Numba loaded - JIT kernels (disk cache reused if present)")
 
     # Re-compile les 3 kernels chauds avec @jit, en remplaçant les versions
     # pure-Python définies plus bas.
+    # nogil : les workers de la carte d'ombre les appellent ensemble, un cœur
+    # chacun. Surtout pas parallel=True : là où ni OpenMP ni TBB n'est installé
+    # (l'archive macOS), numba se rabat sur sa couche « workqueue », qui arrête
+    # le programme dès que deux threads y entrent en même temps.
     @_jit(nopython=True, cache=True)
     def _wc_jit(wc_values):
         heights = np.empty(len(wc_values), dtype=np.float64)
@@ -284,12 +284,12 @@ def _try_load_numba():
             else: heights[i] = 0.0
         return heights
 
-    @_jit(nopython=True, parallel=True, cache=True, fastmath=True)
+    @_jit(nopython=True, nogil=True, cache=True, fastmath=True)
     def _ray_jit(obstacle_profile, ground_profile, object_heights, ray_altitudes, tolerance):
         n_rays, n_steps = obstacle_profile.shape
         relief_is_blocking = np.zeros(n_rays, dtype=np.bool_)
         veg_is_blocking = np.zeros(n_rays, dtype=np.bool_)
-        for i in _prange(n_rays):
+        for i in range(n_rays):
             for j in range(n_steps):
                 if not relief_is_blocking[i] and ground_profile[i, j] > (ray_altitudes[i, j] + tolerance):
                     relief_is_blocking[i] = True
@@ -297,13 +297,13 @@ def _try_load_numba():
                     veg_is_blocking[i] = True
         return relief_is_blocking, veg_is_blocking
 
-    @_jit(nopython=True, parallel=True, cache=True, fastmath=True)
+    @_jit(nopython=True, nogil=True, cache=True, fastmath=True)
     def _seg_jit(xs, ys, x1, y1, x2, y2):
         n = xs.size
         m = x1.size
         best_idx = np.empty(n, dtype=np.int64)
         best_t   = np.empty(n, dtype=np.float64)
-        for i in _prange(n):
+        for i in range(n):
             px = xs[i]; py = ys[i]
             min_d2 = 1.0e300
             bi = 0; bt = 0.0
@@ -481,9 +481,8 @@ HISTORY_FILE = str(DOSSIER_ETAT / 'gpx_analyzer_history.json')
 PREFS_FILE = str(DOSSIER_ETAT / _dossiers.DOSSIERS.preferences)   # langue et dossier_sorties
 HISTORY_MAX_ENTRIES = 30
 # Workers de la carte d'ombre : adaptatif au lieu d'un 4 codé en dur. Le gain
-# threads plafonne car pysolar (Python pur) ne relâche pas le GIL et numba
-# (parallel=True) sature déjà les cœurs → au-delà de cpu_count on sur-souscrit
-# (mesuré : sur 4 cœurs, w=4 bat w=8). cpu_count est donc un défaut sain.
+# threads plafonne car pysolar (Python pur) ne relâche pas le GIL, et au-delà
+# de cpu_count on sur-souscrit les cœurs. cpu_count est donc un défaut sain.
 DEFAULT_NUM_WORKERS = os.cpu_count() or 4
 # Largeur de la trace dans le KML, en pixels (4 jusqu'à la 1.14 : trop fin).
 DEFAULT_LINE_WIDTH = 8
@@ -561,6 +560,44 @@ def _bilinear_sample_raster(data_arr, rows_f, cols_f, nodata=-9999, fallback=0.0
     return out
 
 
+def _groupes(*colonnes):
+    """Combinaisons distinctes de colonnes entières, et le rang de chaque ligne.
+
+    Même résultat que np.unique(..., axis=0, return_inverse=True), sans trier :
+    chaque combinaison reçoit un numéro, puis on compte. Un lot de rayons a deux
+    millions d'échantillons pour une poignée de dalles, et ce tri prenait les
+    trois quarts du temps de la carte d'ombre d'une petite trace.
+
+    Returns:
+        (colonnes distinctes, dans l'ordre lexicographique ; rang de chaque ligne)
+    """
+    numeros = np.zeros(np.shape(colonnes[0]), dtype=np.int64)
+    if numeros.size == 0:
+        return [np.zeros(0, dtype=np.int64) for _ in colonnes], numeros
+    bornes, total = [], 1
+    for colonne in colonnes:
+        colonne = np.asarray(colonne, dtype=np.int64)
+        debut = int(colonne.min())
+        taille = int(colonne.max()) - debut + 1
+        numeros = numeros * taille + (colonne - debut)
+        bornes.append((debut, taille))
+        total *= taille
+
+    if total <= 4 * numeros.size + 1024:
+        presents = np.flatnonzero(np.bincount(numeros, minlength=total))
+        rangs = np.zeros(total, dtype=np.int64)
+        rangs[presents] = np.arange(presents.size)
+        inverse = rangs[numeros]
+    else:   # valeurs très dispersées : le tableau de comptage serait trop grand
+        presents, inverse = np.unique(numeros, return_inverse=True)
+
+    distinctes = []
+    for debut, taille in reversed(bornes):
+        distinctes.insert(0, presents % taille + debut)
+        presents = presents // taille
+    return distinctes, inverse
+
+
 # Approximation equirectangulaire : excellente pour petits segments (ex. ~10 m)
 def equirect_m_vec(lat1, lon1, lat2, lon2, radius=EARTH_RADIUS):
     lat1r = np.deg2rad(lat1)
@@ -578,7 +615,10 @@ def equirect_m_vec(lat1, lon1, lat2, lon2, radius=EARTH_RADIUS):
 # Quantification du cache solaire (défauts ; le pas temporel effectif vient
 # de --solar-step-s / la GUI, transmis en `step_s`/`solar_step_s`).
 SOLAR_ROUND_SEC = 600   # 10 min
-SOLAR_ROUND_DEG = 2e-3  # ≈ 220 m en latitude
+# ≈ 2 km en latitude : le soleil y bouge d'environ 0,02°, dix fois moins que
+# pendant une minute. Plus fin, on ne ferait que rappeler pysolar pour rien
+# (à 0,002°, 85 % du temps de la carte d'une boucle de 62 km).
+SOLAR_ROUND_DEG = 2e-2
 
 
 class _BoundedDictCache:
@@ -951,6 +991,9 @@ def _q_time(dtutc, step_s=SOLAR_ROUND_SEC):
     ts = int(dtutc.timestamp())
     return ts - (ts % step_s)
 
+def _milieu_du_pas(ts_q, step_s):
+    return datetime.fromtimestamp(ts_q + step_s / 2.0, tz=pytz.utc)
+
 def _q_coord(x, step=SOLAR_ROUND_DEG):
     return round(x / step) * step
 
@@ -964,7 +1007,10 @@ def solar_altaz_cached(lat, lon, dtutc, step_s=SOLAR_ROUND_SEC):
     (auparavant chaque variante utilisait un schéma de quantification
     différent — round(lat,4)+datetime vs _q_coord+int — donc le cache
     était fragmenté et aucune entrée n'était jamais réutilisée entre
-    les deux fonctions)."""
+    les deux fonctions).
+
+    La position est celle du CENTRE de la case (lieu et temps), pas celle du
+    premier point vu : la carte ne dépend plus de l'ordre des workers."""
     lat_q = _q_coord(lat)
     lon_q = _q_coord(lon)
     ts_q  = _q_time(dtutc, step_s=step_s)
@@ -980,25 +1026,20 @@ def solar_altaz_cached(lat, lon, dtutc, step_s=SOLAR_ROUND_SEC):
     if v is not None:
         return v
 
-    az, alt = GET_POSITION(lat, lon, dtutc)
+    az, alt = GET_POSITION(lat_q, lon_q, _milieu_du_pas(ts_q, step_s))
 
     SOLAR_CACHE[key] = (alt, az)
     return alt, az
 
 def solar_altaz_cached_vec(lats, lons, ts, step_s=SOLAR_ROUND_SEC):
     """Version vectorisée + cache. `ts` = timestamps UTC (float, secondes
-    depuis l'epoch). La quantification (temps + coord) est faite en NumPy
-    pour la clé de cache ; pour les misses, pysolar est appelé avec l'heure
-    ORIGINALE reconstruite depuis ts[i] (résultat identique au calcul d'origine).
+    depuis l'epoch). Même quantification et même représentant (le centre de la
+    case) que solar_altaz_cached.
 
-    Groupement par clé quantifiée via np.unique : un bloc de carte d'ombre
-    de 65 000 pixels ne contient que quelques dizaines de clés distinctes
-    (SOLAR_ROUND_DEG ≈ 220 m). L'ancienne boucle faisait n lookups
-    SOLAR_CACHE en Python, chacun prenant le lock du cache — contendu entre
-    les workers de compute_shadow_geotiff. On résout maintenant chaque clé
-    UNE fois puis on redistribue par indexation NumPy. return_index donne la
-    PREMIÈRE occurrence de chaque groupe comme représentant : même choix que
-    l'ancienne itération séquentielle → résultats identiques."""
+    Un bloc de carte d'ombre de 65 000 pixels ne contient que quelques
+    dizaines de cases distinctes : chacune est résolue UNE fois, puis
+    redistribuée par indexation NumPy, au lieu de n lookups Python prenant
+    chacun le lock du cache."""
     n = len(lats)
     if n == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
@@ -1007,31 +1048,25 @@ def solar_altaz_cached_vec(lats, lons, ts, step_s=SOLAR_ROUND_SEC):
     lons_arr = np.asarray(lons, dtype=np.float64)
     ts_arr   = np.asarray(ts,   dtype=np.float64)
 
-    # Quantification spatiale vectorisée (cohérent avec _q_coord)
-    inv = 1.0 / SOLAR_ROUND_DEG
-    lat_q = np.round(lats_arr * inv) * SOLAR_ROUND_DEG
-    lon_q = np.round(lons_arr * inv) * SOLAR_ROUND_DEG
-
-    # Quantification temporelle vectorisée (cohérent avec _q_time)
+    # Numéros de case, cohérents avec _q_coord et _q_time
     step_i = int(step_s)
-    ts_q = (ts_arr.astype(np.int64) // step_i) * step_i  # entiers (timestamp UTC)
+    (i_lats, i_lons, i_ts), inverse = _groupes(
+        np.round(lats_arr / SOLAR_ROUND_DEG).astype(np.int64),
+        np.round(lons_arr / SOLAR_ROUND_DEG).astype(np.int64),
+        ts_arr.astype(np.int64) // step_i)
 
-    # float64 représente exactement les entiers < 2^53 : ts_q reste exact.
-    keys = np.column_stack((lat_q, lon_q, ts_q.astype(np.float64)))
-    uniq, first_idx, inverse = np.unique(
-        keys, axis=0, return_index=True, return_inverse=True)
-
-    u_alts = np.empty(len(uniq), dtype=np.float64)
-    u_azs  = np.empty(len(uniq), dtype=np.float64)
-    for k in range(len(uniq)):
+    u_alts = np.empty(len(i_ts), dtype=np.float64)
+    u_azs  = np.empty(len(i_ts), dtype=np.float64)
+    for k in range(len(i_ts)):
+        lat_q = int(i_lats[k]) * SOLAR_ROUND_DEG
+        lon_q = int(i_lons[k]) * SOLAR_ROUND_DEG
+        ts_q = int(i_ts[k]) * step_i
         # step_i dans la clé : cf. solar_altaz_cached (contamination croisée
         # entre pas 60 s et 600 s au sein d'un même process sinon).
-        key = (float(uniq[k, 0]), float(uniq[k, 1]), int(uniq[k, 2]), step_i)
+        key = (lat_q, lon_q, ts_q, step_i)
         v = SOLAR_CACHE.get(key)
         if v is None:
-            i = int(first_idx[k])   # représentant : coordonnées/temps ORIGINAUX
-            dt_i = datetime.fromtimestamp(float(ts_arr[i]), tz=pytz.utc)
-            z, a = GET_POSITION(lats_arr[i], lons_arr[i], dt_i)
+            z, a = GET_POSITION(lat_q, lon_q, _milieu_du_pas(ts_q, step_i))
             v = (a, z)
             SOLAR_CACHE[key] = v
         u_alts[k], u_azs[k] = v
@@ -1120,6 +1155,7 @@ class VegetationManager:
     def __init__(self, worldcover_dir="WorldCover", auto_download=True, progress_callback=None):
         self.worldcover_dir, self.auto_download = worldcover_dir, auto_download
         self.datasets, self.height_cache, self.missing_tiles = {}, {}, set()
+        self._verrou_telechargement = threading.Lock()
         self.enabled = False
         self.progress_callback = progress_callback 
         if RASTERIO_AVAILABLE:
@@ -1203,6 +1239,7 @@ class VegetationManager:
 
             self.datasets[tile_key] = {
                 'dataset': ds, 
+                'verrou': threading.Lock(),
                 'bounds': ds.bounds, 
                 'transform': ds.transform, 
                 'inv_transform': ~ds.transform
@@ -1230,17 +1267,20 @@ class VegetationManager:
         lat_tiles = (lats // 3).astype(np.int32) * 3
         lon_tiles = (lons // 3).astype(np.int32) * 3
         
-        tile_indices = np.column_stack((lat_tiles, lon_tiles))
-        unique_indices, inverse = np.unique(tile_indices, axis=0, return_inverse=True)
+        (lat_uniques, lon_uniques), inverse = _groupes(lat_tiles, lon_tiles)
         
-        for idx, (lat_t, lon_t) in enumerate(unique_indices):
+        for idx, (lat_t, lon_t) in enumerate(zip(lat_uniques, lon_uniques)):
             tile_key = (int(lat_t), int(lon_t))
             
             if tile_key not in self.datasets:
                 tile_name = self.tile_indices_to_name(lat_t, lon_t)
-                if self.auto_download and tile_name not in self.missing_tiles:
-                    if not self._download_tile(tile_name):
-                        self.missing_tiles.add(tile_name)
+                # Un seul worker télécharge la dalle (~120 Mo), les autres
+                # l'attendent et la trouvent chargée.
+                with self._verrou_telechargement:
+                    if (tile_key not in self.datasets and self.auto_download
+                            and tile_name not in self.missing_tiles):
+                        if not self._download_tile(tile_name):
+                            self.missing_tiles.add(tile_name)
                 if tile_key not in self.datasets: # Re-check after download attempt
                     continue
 
@@ -1266,7 +1306,10 @@ class VegetationManager:
             
             window_from_bounds = Window.from_slices((min_row_clamp, max_row_clamp + 1), (min_col_clamp, max_col_clamp + 1))
             
-            arr = data['dataset'].read(1, window=window_from_bounds)
+            # Un jeu de données GDAL ne se lit pas depuis deux threads à la
+            # fois : sans verrou, la lecture échoue ou fait planter Python.
+            with data['verrou']:
+                arr = data['dataset'].read(1, window=window_from_bounds)
             h_window, w_window = arr.shape
 
             rows_relative = rows - min_row_clamp
@@ -1792,21 +1835,17 @@ class LidarManager:
 
         # Projection HORS lock : transformer thread-local (cf. TransformerPool),
         # donc pas de partage d'instance pyproj entre workers → pas besoin de
-        # sérialiser. Le groupement par tuile (np.unique) est purement local.
+        # sérialiser. Le groupement par tuile est purement local.
         transformer = TransformerPool.wgs84_to_lambert()
         xs, ys = transformer.transform(lons, lats)
         xs = np.asarray(xs, dtype=np.float64)
         ys = np.asarray(ys, dtype=np.float64)
 
-        # Indices de tuile (grille 1 km) + tuiles uniques via bit-pack 1D
-        txs = np.floor_divide(xs, tile_size).astype(np.int32)
-        tys = np.floor_divide(ys, tile_size).astype(np.int32)
-        tile_keys = (txs.astype(np.int64) << 32) | (tys.astype(np.int64) & 0xFFFFFFFF)
-        unique_keys, inverse_indices = np.unique(tile_keys, return_inverse=True)
-        tx_unique = (unique_keys >> 32).astype(np.int32)
-        ty_unique = (unique_keys & 0xFFFFFFFF).astype(np.int32)
-        unique_tiles = [(int(tx_unique[k]), int(ty_unique[k]))
-                        for k in range(len(unique_keys))]
+        # Indices de tuile (grille 1 km) et tuiles distinctes
+        (tx_unique, ty_unique), inverse_indices = _groupes(
+            np.floor_divide(xs, tile_size).astype(np.int32),
+            np.floor_divide(ys, tile_size).astype(np.int32))
+        unique_tiles = [(int(tx), int(ty)) for tx, ty in zip(tx_unique, ty_unique)]
 
         # Lazy-load + capture des références de tuiles : SEULE section sous lock
         # (mutation du cache LRU + chargement disque). Pour des tuiles déjà en
@@ -2630,8 +2669,8 @@ class HGTDataManager:
         lon_tiles = np.floor(lons).astype(int)
 
         # 2. Grouper les points par tuile unique
-        tile_coords = np.vstack((lat_tiles, lon_tiles)).T
-        unique_tile_coords, inverse_indices = np.unique(tile_coords, axis=0, return_inverse=True)
+        (lat_uniques, lon_uniques), inverse_indices = _groupes(lat_tiles, lon_tiles)
+        unique_tile_coords = [(int(la), int(lo)) for la, lo in zip(lat_uniques, lon_uniques)]
 
         # 3. Pour chaque tuile unique, s'assurer qu'it's ready (téléchargée + métadonnées chargées) et la charger en RAM
         for lat_t, lon_t in unique_tile_coords:
@@ -3561,13 +3600,13 @@ def compute_shadow_geotiff(processed_data, hgt_manager, shadow_mode,
     
     hgt_manager.shadowmode = shadow_mode
 
-    cancelled = False
     # Livrable atomique : écrit dans un .part, publié par os.replace en fin de
     # calcul. Un Arrêter (kill du sous-processus) pendant l'écriture ne laisse
     # jamais un .tif final tronqué (même pattern que les téléchargements).
     out_tmp = out_tif + ".part"
-    with rasterio.open(out_tmp, 'w', **profile) as dst:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
+    try:
+        with rasterio.open(out_tmp, 'w', **profile) as dst, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
 
             block_tasks = []
             for j in range(0, height, block_size):
@@ -3579,38 +3618,37 @@ def compute_shadow_geotiff(processed_data, hgt_manager, shadow_mode,
                            shadow_mode, hgt_manager)
                     block_tasks.append(args)
 
-            futures = {executor.submit(process_block, task): task for task in block_tasks}
+            futures = [executor.submit(process_block, task) for task in block_tasks]
 
-            for future in concurrent.futures.as_completed(futures):
-                if CANCEL_EVENT.is_set():
-                    # Annule les blocs pas encore démarrés ; les num_workers
-                    # blocs en cours finissent (le shutdown du with attend),
-                    # leurs résultats sont ignorés.
-                    for f in futures:
-                        f.cancel()
-                    cancelled = True
-                    break
-                i, j, result_block = future.result()
-                dst.write(result_block,
-                         window=Window(i, j, result_block.shape[1],
-                                      result_block.shape[0]), indexes=1)
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    check_cancelled()
+                    i, j, result_block = future.result()
+                    dst.write(result_block,
+                             window=Window(i, j, result_block.shape[1],
+                                          result_block.shape[0]), indexes=1)
 
-                processed_blocks += 1
+                    processed_blocks += 1
 
-                # 🔥 Update GUI uniquement tous les N blocs
-                if progress_callback and (processed_blocks % GUI_UPDATE_INTERVAL == 0
-                                         or processed_blocks == total_blocks):
-                    progress = 60 + (processed_blocks / total_blocks) * 30
-                    progress_callback(progress,
-                                    f"Carte: {processed_blocks}/{total_blocks}")
-
-    if cancelled:
+                    # 🔥 Update GUI uniquement tous les N blocs
+                    if progress_callback and (processed_blocks % GUI_UPDATE_INTERVAL == 0
+                                             or processed_blocks == total_blocks):
+                        progress = 60 + (processed_blocks / total_blocks) * 30
+                        progress_callback(progress,
+                                        f"Carte: {processed_blocks}/{total_blocks}")
+            except BaseException:
+                # Arrêt demandé ou bloc en échec : la carte est perdue, inutile
+                # de calculer les blocs pas encore démarrés. Les num_workers en
+                # cours finissent (le shutdown du with les attend).
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+    except BaseException:
         # Carte partielle inutilisable : la purger avant de remonter.
         try:
             os.remove(out_tmp)
         except OSError:
             pass
-        raise CalculationCancelled("stop requested")
+        raise
 
     os.replace(out_tmp, out_tif)
 
@@ -4224,6 +4262,8 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
             logging.info(f"🌞 Creating {len(range(0, len(processed_data), sun_ray_interval))} sun rays (at the KML root)...")
             ray_styles = make_ray_styles()
             rays_created = 0
+            # Le pas du calcul : le rayon dessiné est celui qui a été testé.
+            pas_solaire = getattr(hgt_manager, 'solar_step_s', SOLAR_ROUND_SEC)
             
             for idx in range(0, len(processed_data), sun_ray_interval):
                 item = processed_data[idx]
@@ -4238,7 +4278,7 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
                 alt0 = elev0 + OBSERVER_EYE_HEIGHT
                 
                 try:
-                    sun_alt, sun_az = solar_altaz_cached(lat0, lon0, pt.time)
+                    sun_alt, sun_az = solar_altaz_cached(lat0, lon0, pt.time, step_s=pas_solaire)
                     
                     if sun_alt <= 0: continue
 
