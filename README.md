@@ -372,6 +372,7 @@ Main options (full list: `gpxsolar.exe --help`):
 --max-shadow-distance 1000       # max shadow-detection range (m)
 --margin-meters 500              # bbox margin around the track, shadow map (m)
 --passage-interval-min 0         # timestamped waypoints (0=none)
+--line-width 8                   # track width in the KML (pixels)
 --no-vegetation-shadow           # ignore the vegetation shadow
 --no-download-vegetation         # do not download WorldCover
 --output analyse_solaire.csv     # output CSV name

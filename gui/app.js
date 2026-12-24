@@ -28,7 +28,7 @@ const I18N = {
     "f.slopearrows":"Flèches de sens sur la trace", "hint.slopewin":"= fenêtre de lissage de la pente",
     "out.openkml":"Ouvrir le KML résultat après calcul", "out.tiles":"Visualiser les tuiles (KML)",
     "out.shadowmap":"Générer carte d'ombre (GeoTIFF)", "out.sunrays":"Visualiser rayons solaires (KML)",
-    "f.rayint":"Intervalle rayons",
+    "f.rayint":"Intervalle rayons", "f.linewidth":"Largeur de la trace (px)",
     "leg.kml":"Couleurs KML — Ombre/Soleil", "leg.slope":"Couleurs KML — Pentes (abs)", "leg.tile":"Tuiles (visualisation)",
     // Items de légende (label complet « nom — description »), clé portée par les données Python
     "leg.sun":"Soleil — Ensoleillé", "leg.shaderelief":"Ombre Relief — Terrain/Montagne",
@@ -81,7 +81,7 @@ const I18N = {
     "f.slopearrows":"Direction arrows on the track", "hint.slopewin":"= slope smoothing window",
     "out.openkml":"Open result KML after run", "out.tiles":"Visualise tiles (KML)",
     "out.shadowmap":"Generate shadow map (GeoTIFF)", "out.sunrays":"Visualise sun rays (KML)",
-    "f.rayint":"Ray interval",
+    "f.rayint":"Ray interval", "f.linewidth":"Track width (px)",
     "leg.kml":"KML colors — Shade/Sun", "leg.slope":"KML colors — Slope (abs)", "leg.tile":"Tiles (visualisation)",
     "leg.sun":"Sun — Sunlit", "leg.shaderelief":"Relief shade — Terrain/Mountain",
     "leg.shadeveg":"Vegetation shade — Tall vegetation", "leg.shaderv":"Relief+Veg shade — Relief + Vegetation",
@@ -261,6 +261,7 @@ function loadDefaults(d) {
   document.getElementById('f-visualize-sun-rays').checked  = !!d.visualize_sun_rays;
   document.getElementById('f-sun-ray-interval').value      = d.sun_ray_interval || '20';
   document.getElementById('f-show-slope-arrows').checked   = !!d.show_slope_arrows;
+  document.getElementById('f-line-width').value            = d.line_width || '8';
   appliquerLegendes();
   attacherListeners();
 }
@@ -718,6 +719,7 @@ function getConfig() {
     generate_shadow_map:  pente ? false : document.getElementById('f-generate-shadow-map').checked,
     visualize_sun_rays:   pente ? false : document.getElementById('f-visualize-sun-rays').checked,
     sun_ray_interval:     document.getElementById('f-sun-ray-interval').value,
+    line_width:           document.getElementById('f-line-width').value,
     // Flèches de sens : pertinent seulement en pente (case masquée en ombre).
     show_slope_arrows:    pente ? document.getElementById('f-show-slope-arrows').checked : false,
   };

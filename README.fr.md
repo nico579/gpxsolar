@@ -379,6 +379,7 @@ Principales options (liste complète : `gpxsolar.exe --help`) :
 --max-shadow-distance 1000       # portée max de détection d'ombre (m)
 --margin-meters 500              # marge bbox autour de la trace, carte d'ombre (m)
 --passage-interval-min 0         # points de passage horodatés (0=aucun)
+--line-width 8                   # largeur de la trace dans le KML (pixels)
 --no-vegetation-shadow           # ignorer l'ombre de la végétation
 --no-download-vegetation         # ne pas télécharger WorldCover
 --output analyse_solaire.csv     # nom du CSV de sortie
