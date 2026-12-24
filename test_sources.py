@@ -262,8 +262,8 @@ class Programme(Isole):
         self.assertEqual(sortie.exception.code, 0, journal.getvalue())
         return journal.getvalue()
 
-    def kml(self):
-        fichier, = (self.dossier / "GPX_Ombres").glob("*.kml")
+    def kml(self, motif="*.kml"):
+        fichier, = (self.dossier / "GPX_Ombres").glob(motif)
         return fichier.read_text(encoding="utf-8")
 
     def lignes_csv(self):
@@ -280,6 +280,25 @@ class Programme(Isole):
         self.assertEqual(premiere["Départ"], "2026-06-21 08:00:00")
         self.assertEqual(premiere["Dist Totale (km)"], "1.0")
         self.assertEqual(premiere["% Ensoleillé"], "100.0")
+
+    def test_deux_modes_d_ombre_font_deux_fichiers(self):
+        dalle_copernicus(self.dossier / "HGT" / COPERNICUS)
+        for mode in ("relief", "both"):
+            self.lancer("--shadow-mode", mode, "--no-download-vegetation")
+        noms = [ligne["Fichier"] for ligne in self.lignes_csv()]
+        self.assertEqual(noms, [f"trace_2026-06-21_08h00_CopernicusDEM_ombre_soleil_{mode}_CW.kml"
+                                for mode in ("relief", "both")])
+        self.assertEqual(sorted(os.listdir(self.dossier / "GPX_Ombres")), sorted(noms))
+
+    def test_la_trace_suit_le_relief_entre_ses_points(self):
+        dalle_copernicus(self.dossier / "HGT" / COPERNICUS, pente=20.0)
+        self.lancer("--no-vegetation-shadow")
+        self.lancer("--analysis-type", "pente", "--show-slope-arrows")
+        for motif in ("*_ombre_soleil_*.kml", "*_pente_*.kml"):
+            lignes = re.findall(r"<LineString.*?</LineString>", self.kml(motif), re.DOTALL)
+            self.assertTrue(lignes)
+            for ligne in lignes:
+                self.assertIn("<tessellate>1</tessellate>", ligne)
 
     def test_la_pente_n_est_jamais_mesuree_sous_la_maille(self):
         dalle_copernicus(self.dossier / "HGT" / COPERNICUS, pente=20.0)

@@ -54,7 +54,9 @@ const I18N = {
     // Parcours des fichiers et instance déjà ouverte (repris de lidar2map)
     "browse.title.dir":"📁 Choisir un dossier", "browse.title.file":"📄 Choisir un fichier",
     "browse.choose":"Choisir ce dossier", "browse.select":"Valider la sélection",
-    "browse.empty":"(dossier vide)", "browse.selected":"sélectionné(s) :",
+    "browse.empty":"(dossier vide)", "browse.selected":"sélectionné(s) :", "browse.drives":"Lecteurs",
+    "num.missing":"Nombre attendu. Pour les décimales, essayez le point au lieu de la virgule.",
+    "num.min":"Au moins {n}.", "num.max":"Au plus {n}.", "num.integer":"Nombre entier attendu.",
     "instance.title":"gpxsolar est déjà ouvert",
     "instance.hint":"Une instance tourne déjà et s'affiche dans cet onglet. Pour lancer un calcul en parallèle, démarrez une nouvelle instance (second serveur).",
     "instance.keep":"Continuer avec cette instance", "instance.new":"➕ Nouvelle instance",
@@ -104,7 +106,9 @@ const I18N = {
     "stopping":"⏳ Stopping…",
     "browse.title.dir":"📁 Choose a folder", "browse.title.file":"📄 Choose a file",
     "browse.choose":"Choose this folder", "browse.select":"Confirm selection",
-    "browse.empty":"(empty folder)", "browse.selected":"selected:",
+    "browse.empty":"(empty folder)", "browse.selected":"selected:", "browse.drives":"Drives",
+    "num.missing":"Number expected. For decimals, try a point instead of a comma.",
+    "num.min":"At least {n}.", "num.max":"At most {n}.", "num.integer":"Whole number expected.",
     "instance.title":"gpxsolar is already open",
     "instance.hint":"An instance is already running and is shown in this tab. To run a computation in parallel, start a new instance (second server).",
     "instance.keep":"Continue with this instance", "instance.new":"➕ New instance",
@@ -183,6 +187,7 @@ function initFromData(d) {
   buildLegend('legend-slope', d.slope_legend || []);
   buildLegend('legend-tile',  d.tile_legend || []);
   loadDefaults(d.defaults || {});
+  _calcul = d.calcul || '';   // connu avant le premier clic sur « Lancer »
   buildHistorique(d.historique || []);
   ajouterLigneLog(t('log.init1'), 'dim');
   ajouterLigneLog(t('log.init2'), 'dim');
@@ -325,6 +330,7 @@ async function pickGpx() {
 let _browseState = null;   // {mode:'dir'|'file', multiple, exts, kind, path, selection, resolve}
 
 function _browseCheminEnfant(base, nom) {
+  if (!base) return nom;   // un lecteur de Windows est déjà un chemin entier
   const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
   return base.endsWith(sep) ? base + nom : base + sep + nom;
 }
@@ -336,7 +342,7 @@ function _browseMajSelection() {
 
 function _browseRender(data) {
   _browseState.path = data.path;
-  document.getElementById('browse-path').textContent = data.path;
+  document.getElementById('browse-path').textContent = data.path || t('browse.drives');
   document.getElementById('browse-up').disabled = !data.parent;
   const liste = document.getElementById('browse-list');
   liste.innerHTML = '';
@@ -633,11 +639,17 @@ async function boucleDeSondage() {
   _polling = setTimeout(boucleDeSondage, 250);
 }
 
+// Le serveur garde le journal du calcul : la page dit lequel elle affiche et
+// combien de lignes elle en a, et reçoit la suite. Rechargée, elle repart de
+// zéro et retrouve tout.
+let _calcul = '';
+let _lues = 0;
+
 let _echecsPoll = 0;
 async function pollOnce() {
   let r;
   try {
-    r = await api.poll_log();
+    r = await api.poll_log(_calcul, _lues);
     _echecsPoll = 0;
   } catch(e) {
     // Serveur arrêté ou relancé (icône) : quelques échecs tolérés, puis un
@@ -655,6 +667,14 @@ async function pollOnce() {
       r.items.forEach(it => {
         if (it.line !== undefined) ajouterLigneLog(it.line, it.tag || 'ok');
       });
+      _calcul = r.calcul;
+      _lues = r.lues;
+    }
+    // Un calcul tourne sans que cette page l'ait lancé : elle vient d'être
+    // rechargée, ou il est parti d'un autre onglet. Elle en prend la suite.
+    if (r && r.running && !_running) {
+      _precedent = null;
+      afficherEnCours();
     }
     if (r && r.progress) {
       const p = r.progress;
@@ -663,7 +683,7 @@ async function pollOnce() {
       const fs = document.getElementById('footer-status');
       if (fs && _running) fs.textContent = `${Math.round(v)}% — ${(p.text||'').substring(0,80)}`;
     }
-    if (_running && r && r.done) {
+    if (_running && r && r.done && r.calcul !== _precedent) {
       _running = false;
       const code = r.code;
       const stopped = (code === 130);   // annulation utilisateur, pas une erreur
@@ -692,6 +712,42 @@ async function pollOnce() {
 
 // ── Lancement ────────────────────────────────────────────────────────────────
 let _running = false;
+// Le dernier calcul connu avant un lancement : son « terminé » peut encore
+// arriver, et n'annonce pas la fin du nouveau.
+let _precedent = null;
+
+// Ce qui ne va pas dans un champ numérique, '' si tout va bien. `step` ne règle
+// que les flèches : 250 m convient, même si elles vont de 100 en 100.
+function erreurNombre(champ) {
+  const v = champ.validity;
+  if (v.badInput || champ.value === '') return t('num.missing');
+  if (v.rangeUnderflow) return tf('num.min', {n: champ.min});
+  if (v.rangeOverflow) return tf('num.max', {n: champ.max});
+  if (!champ.step.includes('.') && !Number.isInteger(Number(champ.value))) return t('num.integer');
+  return '';
+}
+
+// Signale sur place, dans la bulle du navigateur, le premier champ visible à
+// corriger. Rend faux s'il y en a un.
+function nombresCorrects() {
+  for (const champ of document.querySelectorAll('#form-inner input[type=number]')) {
+    const erreur = champ.offsetParent ? erreurNombre(champ) : '';
+    champ.setCustomValidity(erreur);
+    if (erreur) {
+      champ.addEventListener('input', () => champ.setCustomValidity(''), {once: true});
+      champ.reportValidity();
+      return false;
+    }
+  }
+  return true;
+}
+
+// Valeur d'un champ numérique. Masqué par le mode choisi et mal rempli, il est
+// omis : le serveur prend sa valeur par défaut.
+function nombre(id) {
+  const champ = document.getElementById(id);
+  return erreurNombre(champ) ? undefined : champ.value;
+}
 
 function getConfig() {
   const analysisType = getRadio('analysis');
@@ -701,12 +757,12 @@ function getConfig() {
     date:                 iso_to_ddmmyyyy(document.getElementById('f-date').value),
     time:                 document.getElementById('f-time').value,
     dem_source:           getRadio('dem'),
-    analysis_resolution:  document.getElementById('f-analysis-resolution').value,
-    max_distance:         document.getElementById('f-max-distance').value,
-    margin_meters:        document.getElementById('f-margin-meters').value,
-    batch_size:           document.getElementById('f-batch-size').value,
-    num_workers:          document.getElementById('f-num-workers').value,
-    passage_interval_min: document.getElementById('f-passage-interval').value,
+    analysis_resolution:  nombre('f-analysis-resolution'),
+    max_distance:         nombre('f-max-distance'),
+    margin_meters:        nombre('f-margin-meters'),
+    batch_size:           nombre('f-batch-size'),
+    num_workers:          nombre('f-num-workers'),
+    passage_interval_min: nombre('f-passage-interval'),
     solar_step_s:         document.getElementById('f-solar-step').value,
     shadow_mode:          getRadio('shadow'),
     // Mode pente : la pente est indépendante du sens de marche, on force un
@@ -718,8 +774,8 @@ function getConfig() {
     visualize_tiles:      document.getElementById('f-visualize-tiles').checked,
     generate_shadow_map:  pente ? false : document.getElementById('f-generate-shadow-map').checked,
     visualize_sun_rays:   pente ? false : document.getElementById('f-visualize-sun-rays').checked,
-    sun_ray_interval:     document.getElementById('f-sun-ray-interval').value,
-    line_width:           document.getElementById('f-line-width').value,
+    sun_ray_interval:     nombre('f-sun-ray-interval'),
+    line_width:           nombre('f-line-width'),
     // Flèches de sens : pertinent seulement en pente (case masquée en ombre).
     show_slope_arrows:    pente ? document.getElementById('f-show-slope-arrows').checked : false,
   };
@@ -730,30 +786,40 @@ function setFormLocked(locked) {
     .forEach(el => el.disabled = locked);
 }
 
-async function lancer() {
-  const cfg = getConfig();
-  if (!cfg.gpx_file) { alert(t('req.gpx')); return; }
-  if (!cfg.date)     { alert(t('req.date')); return; }
-  if (!cfg.time)     { alert(t('req.time')); return; }
-  if (!cfg.dem_source) { alert(t('req.dem')); return; }
-
+// Formulaire verrouillé, « Arrêter » actif, journal ouvert.
+function afficherEnCours() {
+  _running = true;
   document.getElementById('btn-run').disabled  = true;
   document.getElementById('btn-stop').disabled = false;
   setFormLocked(true);
-  _running = true;
   document.getElementById('log-status').textContent = t('running');
   document.getElementById('footer-status').textContent = t('running');
   setLogProgress(0, '');
   // Ouvrir automatiquement le panneau de log
   const panLog = document.getElementById('panneau-log');
   if (panLog && panLog.classList.contains('hidden')) toggleLogPanel();
+}
 
+async function lancer() {
+  const cfg = getConfig();
+  if (!cfg.gpx_file) { alert(t('req.gpx')); return; }
+  if (!cfg.date)     { alert(t('req.date')); return; }
+  if (!cfg.time)     { alert(t('req.time')); return; }
+  if (!cfg.dem_source) { alert(t('req.dem')); return; }
+  if (!nombresCorrects()) return;
+
+  _precedent = _calcul;
+  afficherEnCours();
+  const stop = document.getElementById('btn-stop');
+  stop.disabled = true;   // rien à arrêter avant que le serveur ait répondu
   try {
     const res = await api.launch(cfg);
     if (res && res.error) {
       alert(res.error);
       btnReset();
       _running = false;
+    } else {
+      stop.disabled = !_running;
     }
   } catch(e) {
     alert(t('launcherr') + e);
@@ -766,10 +832,12 @@ async function arreter() {
   // actif : pollOnce détecte la fin réelle (code 130) et réarme les boutons.
   // Un process tué est mort sans ambiguïté, donc relancer ne répond jamais à
   // tort « un calcul est déjà en cours ».
-  try { await api.stop(); } catch(e) {}
+  // L'attente s'affiche avant l'appel : le journal annonce parfois la fin avant
+  // que le serveur ait répondu, et elle effacerait « Arrêté ».
   document.getElementById('btn-stop').disabled = true;
   document.getElementById('log-status').textContent = t('stopping');
   document.getElementById('footer-status').textContent = t('stopping');
+  try { await api.stop(); } catch(e) {}
 }
 
 function btnReset() {

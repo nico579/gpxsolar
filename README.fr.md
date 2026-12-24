@@ -402,6 +402,8 @@ portée balaie le versant à mesure que le soleil tourne.
 Formulaire dans le navigateur : choix du GPX, date et heure de départ, source d'altitude
 (Copernicus / SRTM / IGN ALTI / IGN LiDAR HD), type d'analyse (soleil/ombre ou
 pente), type d'ombre et options. En mode pente, les champs liés à l'ombre sont masqués.
+Pendant un calcul, la page peut être rechargée, ou fermée puis rouverte : elle en reprend
+le suivi, journal compris.
 
 | Analyse soleil / ombre | Analyse de pente (depuis MNT) |
 |---|---|

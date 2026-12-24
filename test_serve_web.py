@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -44,7 +45,7 @@ def _extraire(*noms, **espace):
           "__file__": str(ROOT / "gpxsolar.py"), **espace}
     trouves = set()
     for noeud in ast.parse(SOURCE).body:
-        nom = (noeud.name if isinstance(noeud, ast.FunctionDef)
+        nom = (noeud.name if isinstance(noeud, (ast.FunctionDef, ast.ClassDef))
                else noeud.targets[0].id if isinstance(noeud, ast.Assign)
                and isinstance(noeud.targets[0], ast.Name) else None)
         if nom in noms:
@@ -89,14 +90,14 @@ class ServeurTests(unittest.TestCase):
         def boom():
             raise RuntimeError("route cassée")
 
-        def parcourir(path, kind, exts, mode):
-            cls.recus.append((path, kind, exts, mode))
+        def noter(*arguments):
+            cls.recus.append(arguments)
             return {"ok": True}
 
         cls.serveur = serveweb.demarrer(
             handler=_serve_web.Handler, bind="127.0.0.1", port=0, trusted_host="", gui_dir=gui,
             api_routes={"init": lambda: {"app": "gpxsolar"}, "boom": boom,
-                        "browse-dir": parcourir},
+                        "browse-dir": noter, "poll-log": noter},
             post_routes={"echo": lambda payload: {"recu": payload}},
             favicon=gui / "icone.ico")
         cls.base = f"http://127.0.0.1:{cls.serveur.server_address[1]}"
@@ -121,6 +122,12 @@ class ServeurTests(unittest.TestCase):
         self.assertEqual(statut, 200)
         self.assertEqual(self.recus, [("C:/gpx", "", [".gpx", ".GPX"], "file")])
 
+    def test_poll_log_lit_ses_parametres(self):
+        type(self).recus.clear()
+        for requete in ("?calcul=2026-12-24T09%3A30&lues=12", "", "?calcul=x&lues=-3"):
+            self.assertEqual(_requete(self.base + "/api/poll-log" + requete)[0], 200)
+        self.assertEqual(self.recus, [("2026-12-24T09:30", 12), ("", 0), ("x", 0)])
+
 
 class FonctionsGpxsolarTests(unittest.TestCase):
     """Les fonctions de gpxsolar.py autour du serveur, extraites du source."""
@@ -131,7 +138,7 @@ class FonctionsGpxsolarTests(unittest.TestCase):
             (racine / "sous-dossier").mkdir()
             for nom in ("a.gpx", "B.GPX", "notes.txt"):
                 (racine / nom).write_text("x", encoding="utf-8")
-            ns = _extraire("_api_browse_dir", _dossiers=types.SimpleNamespace(
+            ns = _extraire("_api_browse_dir", "LECTEURS", _dossiers=types.SimpleNamespace(
                 DOSSIERS=types.SimpleNamespace(documents=lambda: racine)))
             fichiers = ns["_api_browse_dir"](str(racine), "", [".gpx"], "file")
             self.assertEqual(fichiers["dirs"], ["sous-dossier"])
@@ -142,6 +149,31 @@ class FonctionsGpxsolarTests(unittest.TestCase):
             self.assertEqual(ns["_api_browse_dir"]()["path"], str(racine.resolve()))
             self.assertEqual(ns["_api_browse_dir"](str(racine / "absent"))["path"],
                              str(Path.home().resolve()))
+
+    @unittest.skipUnless(os.name == "nt", "les lecteurs sont propres à Windows")
+    def test_parcours_passe_d_un_lecteur_a_l_autre(self):
+        ns = _extraire("_api_browse_dir", "_lecteurs_windows", "LECTEURS")
+        systeme = os.environ["SystemDrive"] + "\\"
+        au_dessus = ns["_api_browse_dir"](systeme)["parent"]
+        lecteurs = ns["_api_browse_dir"](au_dessus)
+        self.assertIn(systeme, lecteurs["dirs"])
+        self.assertIsNone(lecteurs["parent"])
+        self.assertEqual(ns["_api_browse_dir"](systeme)["path"], systeme)
+
+    def test_chaque_page_recoit_tout_le_journal(self):
+        journal = _extraire("JournalDuCalcul", threading=threading)["JournalDuCalcul"]()
+        journal.commencer("premier")
+        journal.put("a")
+        journal.put("b")
+        # Deux pages, l'une en avance sur l'autre.
+        self.assertEqual(journal.suite("premier", 2), {"calcul": "premier", "lues": 2, "items": []})
+        self.assertEqual(journal.suite()["items"], ["a", "b"])
+        journal.put("c")
+        self.assertEqual(journal.suite("premier", 2)["items"], ["c"])
+        # Nouveau calcul : le compte de lignes du précédent ne vaut plus.
+        journal.commencer("second")
+        journal.put("d")
+        self.assertEqual(journal.suite("premier", 3), {"calcul": "second", "lues": 1, "items": ["d"]})
 
     def test_commande_relance(self):
         # Figé, _loader.py remplace argv[0] par _internal/gpxsolar.py : la
@@ -334,7 +366,7 @@ class PontJsTests(unittest.TestCase):
         self.assertEqual(utilises - definis, set())
 
     def test_chaque_route_du_pont_existe_cote_serveur(self):
-        routes_pont = set(re.findall(r"'/api/([\w-]+)'", self.pont))
+        routes_pont = set(re.findall(r"'/api/([\w-]+)[?']", self.pont))
         n = SOURCE.index("def main_serve_gui(")
         corps = SOURCE[n:SOURCE.index("\ndef ", n + 1)]
         routes_serveur = set(re.findall(r'^\s+"([\w-]+)":', corps, re.M))

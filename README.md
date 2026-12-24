@@ -395,6 +395,8 @@ shadow sweeps across the hillside as the sun moves.
 Form in the browser: GPX choice, start date and time, elevation source
 (Copernicus / SRTM / IGN ALTI / IGN LiDAR HD), analysis type (sun/shade or
 slope), shadow type and options. In slope mode the shadow-only fields are hidden.
+While a run is in progress you can reload the page, or close it and open it again: it picks
+up where it was, log included.
 
 | Sun / shade analysis | Slope analysis (from DEM) |
 |---|---|

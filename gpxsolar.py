@@ -114,7 +114,7 @@ if (getattr(sys, "frozen", False) and __name__ == "__main__"
 # de la fenêtre GUI et par le tag de release (deploy.py --new-tag la dérive).
 # Le bump se fait ICI, nulle part ailleurs : avant, la chaîne argparse et
 # APP_VERSION étaient deux littéraux libres de diverger.
-VERSION      = "1.15.0"
+VERSION      = "1.15.1"
 VERSION_DATE = "2026-12"
 
 
@@ -151,7 +151,6 @@ import traceback
 import math
 import csv
 import json
-import queue
 import threading
 import tempfile
 import concurrent.futures
@@ -884,18 +883,6 @@ def load_config() -> dict:
     except (OSError, ValueError) as e:
         logging.warning(f"Cannot load configuration: {e}")
     return {}
-
-# *************************************************************
-# GESTIONNAIRE DE LOGS POUR LINTERFACE GRAPHIQUE
-# *************************************************************
-class QueueHandler(logging.Handler):
-    """Classe pour envoyer les enregistrements de log à une file d'attente."""
-    def __init__(self, log_queue):
-        super().__init__()
-        self.log_queue = log_queue
-
-    def emit(self, record):
-        self.log_queue.put(self.format(record))
 
 # *************************************************************
 # FONCTIONS UTILITAIRES
@@ -3610,7 +3597,9 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
             multigeo = kml.newmultigeometry(name=f"TOTAL_{status.upper()}")
             multigeo.style = shared_styles.get(status.lower(), shared_styles['inconnu'])
             for coords in segments:
-                multigeo.newlinestring(coords=coords)
+                # tessellate : sans lui, la ligne ne touche le sol qu'à ses
+                # points, et passe sous le relief entre deux.
+                multigeo.newlinestring(coords=coords, tessellate=1)
     elif analysis_type == 'pente':
         # Définition des styles pour la pente (schéma séquentiel basé sur la valeur absolue)
         slope_style_map = {
@@ -3675,7 +3664,7 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
             multigeo.style = style
 
             for coords in segments:
-                linestring = multigeo.newlinestring(coords=coords)
+                linestring = multigeo.newlinestring(coords=coords, tessellate=1)
                 linestring.altitudemode = simplekml.AltitudeMode.clamptoground
 
                 # Flèches de sens de parcours (chevron au milieu de chaque
@@ -3721,6 +3710,7 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
                     
                     ls1.altitudemode = simplekml.AltitudeMode.clamptoground
                     ls2.altitudemode = simplekml.AltitudeMode.clamptoground
+                    ls1.tessellate = ls2.tessellate = 1
                     ls1.style = style # Utiliser le style du segment
                     ls2.style = style # Utiliser le style du segment
 
@@ -4134,7 +4124,10 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
                 # Sauvegarder le KML de la trace uniquement
                 dem_name_raw = HGTDataManager.SOURCES.get(dem_source, {}).get('name', dem_source)
                 dem_name = "".join(filter(str.isalnum, dem_name_raw.replace(" ", "")))
-                out_name = f"{os.path.splitext(os.path.basename(file_path))[0]}_{formatted_date}_{formatted_time}_{dem_name}_{analysis_type}_{code}.kml"
+                # Le mode d'ombre fait partie du nom, comme pour la carte : sans
+                # lui, « relief » puis « les deux » écrivaient le même fichier.
+                analyse = f"{analysis_type}_{shadow_mode}" if compute_shadows else analysis_type
+                out_name = f"{os.path.splitext(os.path.basename(file_path))[0]}_{formatted_date}_{formatted_time}_{dem_name}_{analyse}_{code}.kml"
                 out_path = os.path.join(SHADOW_GPX_DIR, out_name)
                 
                 if trace_kml_obj:
@@ -4272,6 +4265,46 @@ def _fichier_icone(gui_dir: Path) -> Path:
     return gui_dir.parent / "assets" / "gpxsolar.ico"
 
 
+class JournalDuCalcul:
+    """Les lignes du dernier calcul, gardées pour toutes les pages ouvertes.
+
+    Jusqu'à la 1.15.0, c'était une file que la première page venue vidait en la
+    lisant : rechargée en plein calcul, la page avait perdu le début du
+    journal, et deux onglets se partageaient les lignes au hasard. Chaque page
+    dit maintenant quel calcul elle suit et combien de lignes elle en a."""
+
+    def __init__(self):
+        self._verrou = threading.Lock()
+        self._calcul = ""
+        self._lignes = []
+
+    def put(self, ligne):
+        with self._verrou:
+            self._lignes.append(ligne)
+
+    def commencer(self, calcul: str):
+        with self._verrou:
+            self._calcul, self._lignes = calcul, []
+
+    def suite(self, calcul: str = "", lues: int = 0) -> dict:
+        """Les lignes à partir de la `lues`-ième, ou toutes si la page en suivait un autre."""
+        with self._verrou:
+            debut = lues if calcul == self._calcul else 0
+            return {"calcul": self._calcul, "lues": len(self._lignes),
+                    "items": self._lignes[debut:]}
+
+
+# Chemin fictif, au-dessus des racines : la liste des lecteurs de Windows.
+LECTEURS = "lecteurs:"
+
+
+def _lecteurs_windows() -> list:
+    """« C:\\ », « D:\\ »..., sans interroger les disques : certains dorment, ou sont en réseau."""
+    import ctypes
+    presents = ctypes.windll.kernel32.GetLogicalDrives()
+    return [f"{chr(65 + rang)}:\\" for rang in range(26) if presents >> rang & 1]
+
+
 def _api_browse_dir(path: str = "", kind: str = "", exts=None, mode: str = "") -> dict:
     """Parcours des dossiers côté serveur, repris de lidar2map : remplace le
     sélecteur de fichier natif de pywebview (retiré). Un navigateur ne peut
@@ -4282,7 +4315,12 @@ def _api_browse_dir(path: str = "", kind: str = "", exts=None, mode: str = "") -
     qu'une erreur : c'est une navigation, pas une action destructive.
     mode='file' : les fichiers sont listés en plus des sous-dossiers, filtrés
     par exts s'il y en a. `kind` (racines par type de dossier chez
-    lidar2map) est accepté pour garder la même route, sans usage ici."""
+    lidar2map) est accepté pour garder la même route, sans usage ici.
+
+    Sous Windows, on remonte de « C:\\ » vers la liste des lecteurs, sans quoi
+    une clé USB ou un second disque resterait hors d'atteinte."""
+    if path == LECTEURS and os.name == "nt":
+        return {"path": "", "parent": None, "dirs": _lecteurs_windows(), "files": []}
     base = Path(path).expanduser() if path else _dossiers.DOSSIERS.documents()
     try:
         base = base.resolve()
@@ -4300,7 +4338,8 @@ def _api_browse_dir(path: str = "", kind: str = "", exts=None, mode: str = "") -
                 fichiers.append(entree.name)
     except OSError:
         pass
-    parent = str(base.parent) if base.parent != base else None
+    parent = (str(base.parent) if base.parent != base
+              else LECTEURS if os.name == "nt" else None)
     return {"path": str(base), "parent": parent, "dirs": dossiers, "files": fichiers}
 
 
@@ -4584,11 +4623,11 @@ def main_serve_gui(args, options):
     les dossiers déjà préparés ; `options` : celles du mode --serve-gui."""
     APP_VERSION = f"v{VERSION}"
 
-    # File de logs partagée entre le logger Python et la page (via polling).
-    log_queue = queue.Queue()
+    # Journal partagé entre le logger Python et les pages (via polling).
+    journal = JournalDuCalcul()
 
     class GuiQueueHandler(logging.Handler):
-        """Handler logging → items JSON dans log_queue."""
+        """Handler logging → items JSON dans le journal."""
         LEVEL_TAG = {
             logging.DEBUG: "dim", logging.INFO: "ok",
             logging.WARNING: "warn", logging.ERROR: "err",
@@ -4596,7 +4635,7 @@ def main_serve_gui(args, options):
         }
         def emit(self, record):
             try:
-                log_queue.put({
+                journal.put({
                     "line": self.format(record) + "\n",
                     "tag": self.LEVEL_TAG.get(record.levelno, "ok"),
                 })
@@ -4691,15 +4730,10 @@ def main_serve_gui(args, options):
             ok = clear_history()
             return {"ok": ok}
 
-        def poll_log(self):
-            items = []
-            try:
-                while True:
-                    items.append(log_queue.get_nowait())
-            except queue.Empty:
-                pass
+        def poll_log(self, calcul="", lues=0):
             return {
-                "items": items,
+                **journal.suite(calcul, lues),
+                "running": self._proc is not None and not self._done,
                 "done": self._done,
                 "code": self._retcode,
                 "progress": self._progress,
@@ -4717,8 +4751,8 @@ def main_serve_gui(args, options):
             if not (proc and proc.poll() is None):
                 return
             self._stopped = True
-            log_queue.put({"line": "\n■ Arrêt demandé - calcul tué immédiatement.\n",
-                           "tag": "warn"})
+            journal.put({"line": "\n■ Arrêt demandé - calcul tué immédiatement.\n",
+                         "tag": "warn"})
             _kill_process_tree(proc)
 
         def _headless_cmd(self, c):
@@ -4815,18 +4849,16 @@ def main_serve_gui(args, options):
             self._progress = {"value": 0, "text": "Starting..."}
             self._t_launch = datetime.now()
             self._cfg_launch = new_config
-            while not log_queue.empty():
-                try:
-                    log_queue.get_nowait()
-                except queue.Empty:
-                    break
+            # Après _done = False : la page ne doit jamais recevoir le nouveau
+            # calcul avec le « terminé » du précédent.
+            journal.commencer(self._t_launch.isoformat())
 
             cmd = self._headless_cmd(new_config)
             env = os.environ.copy()
             env["GPXSOLAR_CHILD"] = "1"          # bascule le child en canal ndjson
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"    # accents propres dans le pipe
-            log_queue.put({"line": "$ " + " ".join(str(x) for x in cmd) + "\n\n", "tag": "dim"})
+            journal.put({"line": "$ " + " ".join(str(x) for x in cmd) + "\n\n", "tag": "dim"})
             try:
                 if os.name == "nt":
                     # CREATE_NO_WINDOW : pas de console qui clignote (utile en dev,
@@ -4859,7 +4891,11 @@ def main_serve_gui(args, options):
                 # Ligne non-JSON (traceback brut, print direct d'une lib) :
                 # l'afficher telle quelle plutôt que la perdre.
                 is_err = ("Error" in line or "Traceback" in line or "error:" in line)
-                log_queue.put({"line": line + "\n", "tag": "err" if is_err else "ok"})
+                if is_err:
+                    # Refus d'argparse, dernière ligne d'un plantage : la page
+                    # le montre, plutôt qu'un « code 2 » sans explication.
+                    self._last_error = line.strip()
+                journal.put({"line": line + "\n", "tag": "err" if is_err else "ok"})
                 return
             if not isinstance(obj, dict):
                 return
@@ -4874,7 +4910,7 @@ def main_serve_gui(args, options):
                 tag = obj.get("tag", "ok")
                 if tag == "err":
                     self._last_error = obj["line"].strip()
-                log_queue.put({"line": obj["line"], "tag": tag})
+                journal.put({"line": obj["line"], "tag": tag})
 
         def _pump(self):
             """Thread lecteur : draine le stdout ndjson du child jusqu'à EOF,
@@ -4895,22 +4931,22 @@ def main_serve_gui(args, options):
                 # 130 = convention SIGINT ; le JS l'affiche « Arrêté ».
                 self._retcode = 130
                 self._progress = {"value": 100, "text": "Stopped"}
-                log_queue.put({"line": "\n■ Calcul arrêté.\n", "tag": "warn"})
+                journal.put({"line": "\n■ Calcul arrêté.\n", "tag": "warn"})
             elif rc == 0:
                 self._retcode = 0
                 self._progress = {"value": 100, "text": "Done"}
-                log_queue.put({"line": "\n✓ Calcul terminé.\n", "tag": "ok"})
+                journal.put({"line": "\n✓ Calcul terminé.\n", "tag": "ok"})
                 try:
                     duree = (datetime.now() - self._t_launch).total_seconds()
                     save_history(self._cfg_launch, duree, args.output)
-                    log_queue.put({"line": f"  Historique enregistré ({HISTORY_FILE}).\n", "tag": "ok"})
+                    journal.put({"line": f"  Historique enregistré ({HISTORY_FILE}).\n", "tag": "ok"})
                 except Exception as he:
-                    log_queue.put({"line": f"  Historique non enregistré : {he}\n", "tag": "warn"})
+                    journal.put({"line": f"  Historique non enregistré : {he}\n", "tag": "warn"})
             else:
                 self._retcode = rc if rc else 1
                 if not self._last_error:
                     self._last_error = f"Le calcul s'est terminé avec le code {self._retcode}."
-                log_queue.put({"line": f"\n✗ Échec (code {self._retcode}).\n", "tag": "err"})
+                journal.put({"line": f"\n✗ Échec (code {self._retcode}).\n", "tag": "err"})
             self._done = True
 
     api = Api()
@@ -4930,6 +4966,7 @@ def main_serve_gui(args, options):
             "tile_legend": TILE_LEGEND,
             "time_options": generate_time_options(),
             "historique": load_history(),
+            "calcul": journal.suite()["calcul"],   # le dernier, fini ou non
             "lang": load_lang(),   # None = auto-détection JS (navigator.language)
         }
 
