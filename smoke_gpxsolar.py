@@ -13,7 +13,7 @@ actuelles (WMS + API altimetrique Geoplateforme) peuvent casser pareil.
 
 Deux familles de checks :
   - pipeline reel, charge utile minuscule : API altimetrique (JSON), WMS avec
-    tile_px reduit (~6 Ko/tuile au lieu de 16 Mo), lookup commune.
+    tile_px reduit (~6 Ko/tuile au lieu de 16 Mo), dalle SRTM (1,3 Mo).
   - HEAD seul pour les tuiles lourdes (WorldCover ~120 Mo, Copernicus ~44 Mo) :
     on valide l'URL construite PAR LE CODE (constantes de classe) et le type
     de contenu, sans tirer la tuile.
@@ -41,6 +41,7 @@ os.environ.setdefault("GPXSOLAR_BOOTSTRAP", "none")   # pas de bootstrap/venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import numpy as np                    # noqa: E402
 import requests                       # noqa: E402
 import gpxsolar as G                  # noqa: E402
 
@@ -48,14 +49,6 @@ import gpxsolar as G                  # noqa: E402
 # meme point que le provider fr-ign du smoke lidar2map).
 LAT, LON = 43.604, 1.444
 ALTI_MIN, ALTI_MAX = 120.0, 200.0     # altitude plausible a Toulouse (~146 m)
-
-
-def _check_geo_api_gouv(tmp):
-    """geo.api.gouv.fr : lookup commune -> code departement."""
-    dept = G.get_department_from_coords(LAT, LON)
-    if dept != "31":
-        return False, f"departement '{dept}' au lieu de '31'"
-    return True, "departement 31"
 
 
 def _check_geopf_alti(tmp):
@@ -86,9 +79,15 @@ def _wms_check(tmp, layer_map, prefix, label):
 
 
 def _check_geopf_wms_rgealti(tmp):
-    """Couche ELEVATION.ELEVATIONGRIDCOVERAGE = DEM du mode Ombre."""
-    return _wms_check(tmp, {"mnt": "ELEVATION.ELEVATIONGRIDCOVERAGE"},
+    """Couche RGE ALTI = DEM du mode Ombre."""
+    return _wms_check(tmp, {"mnt": G.HGTDataManager.COUCHES_IGN["ign_rgealti_5m"][0]},
                       "SMOKE_RGEALTI", "MNT RGE ALTI")
+
+
+def _check_geopf_wms_bdalti(tmp):
+    """Couche BD ALTI 25 m."""
+    return _wms_check(tmp, {"mnt": G.HGTDataManager.COUCHES_IGN["ign_bdalti_25m"][0]},
+                      "SMOKE_BDALTI", "MNT BD ALTI")
 
 
 def _check_geopf_wms_lidarhd(tmp):
@@ -127,25 +126,24 @@ def _check_copernicus(tmp):
 
 
 def _check_srtm1(tmp):
-    """srtm.py (source par defaut) : telecharge une tuile puis echantillonne."""
+    """srtm.py : telecharge une tuile dans tmp puis echantillonne."""
     try:
         import srtm    # noqa: F401  (import differe cote gpxsolar : cf. _init_srtm)
     except ImportError:
         return None, "srtm.py absent"
     mgr = G.HGTDataManager(str(tmp), source="srtm1", log_func=lambda *a: None)
-    val = mgr.get_elevation(LAT, LON)
-    if val is None:
-        return False, "get_elevation a rendu None"
-    val = float(val)
+    val = float(mgr.get_ground_elevations_vec(np.array([LAT]), np.array([LON]))[0])
     if not (ALTI_MIN <= val <= ALTI_MAX):
         return False, f"z = {val:.1f} m hors plage {ALTI_MIN}-{ALTI_MAX}"
+    if not (tmp / "N43E001.hgt").is_file():
+        return False, "dalle ecrite hors du dossier --hgt-dir"
     return True, f"z = {val:.1f} m"
 
 
 CHECKS = {
-    "geo-api-gouv":        _check_geo_api_gouv,
     "geopf-alti":          _check_geopf_alti,
     "geopf-wms-rgealti":   _check_geopf_wms_rgealti,
+    "geopf-wms-bdalti":    _check_geopf_wms_bdalti,
     "geopf-wms-lidarhd":   _check_geopf_wms_lidarhd,
     "worldcover-s3":       _check_worldcover,
     "copernicus-s3":       _check_copernicus,

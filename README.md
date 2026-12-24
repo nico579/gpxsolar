@@ -37,7 +37,7 @@ From a GPX file + date/time:
   *sun* / *shade* by simulating the sun's position (azimuth + altitude via
   `pysolar`) and casting a ray against the terrain and the canopy.
 - **Relief shadows** from a DEM, with several elevation sources to choose from:
-  - **SRTM1 / Copernicus DEM** — global, low/medium resolution
+  - **Copernicus DEM 30 m** (default) and **SRTM 90 m** (30 m in the US) — global
   - **IGN BD ALTI 25 m** — France, medium resolution
   - **IGN RGE ALTI 5 m** — France, high resolution
   - **IGN LiDAR HD 0.5 m** — France, very high resolution (DTM, DSM, CHM)
@@ -47,7 +47,8 @@ From a GPX file + date/time:
   the track by gradient computed from the DEM, never from the GPX elevation
   (which GPS makes unreliable). For France sources it queries the IGN RGE ALTI
   1 m elevation point API, so it downloads no tiles. The *analysis resolution*
-  sets the slope smoothing window, and travel-direction arrows are optional
+  sets the slope smoothing window (never finer than the DEM itself: 30 m with
+  Copernicus, 90 m with SRTM), and travel-direction arrows are optional
   (`--show-slope-arrows`).
 - **Outputs**: colorized KMZ (Google Earth), **MBTiles** overlay + **KML** track
   for smartphone GPS apps (Locus Map, OsmAnd…), and an aggregated CSV. Optional
@@ -73,7 +74,7 @@ Two ways to use gpxsolar:
 
 On first launch, the script creates `~/.gpxsolar/venv` and installs its
 dependencies there (numpy, pyproj, rasterio, shapely, pysolar, pystray, simplekml,
-timezonefinder, gpxpy, pandas…), at the exact versions pinned, with their
+timezonefinder, gpxpy…), at the exact versions pinned, with their
 SHA-256 hashes, in `requirements.txt`. A few hundred MB, **once**.
 
 #### Windows 10+
@@ -237,8 +238,8 @@ window, which alone weighed more than half of the program.
 Then in the page:
 1. Choose a **GPX** file (the "…" button browses your folders).
 2. Select the **date** and **start time**.
-3. Choose an **elevation source**: SRTM/Copernicus (global), IGN ALTI
-   (France), IGN LiDAR HD (France, DTM/DSM/CHM).
+3. Choose an **elevation source**: in France, IGN RGE ALTI, more accurate (or
+   IGN LiDAR HD, DTM/DSM/CHM); elsewhere, Copernicus, the default.
 4. Choose the **analysis type** (sun/shade, or slope coloring) and set the
    options (shadow type, vegetation, analysis resolution).
 5. **Run the computation** → KML/KMZ + CSV.
@@ -358,7 +359,7 @@ Main options (full list: `gpxsolar.exe --help`):
 ```
 --gpx PATH                       # GPX file (triggers command-line mode)
 --date DD/MM/YYYY --time HH:MM   # start date and time
---dem-source {srtm1,copernicus,ign_bdalti_25m,ign_rgealti_5m,ign_lidar_hd}
+--dem-source {copernicus,srtm1,ign_bdalti_25m,ign_rgealti_5m,ign_lidar_hd}  # default: copernicus
 --analysis-type {ombre_soleil,pente}  # sun/shade (default) or slope coloring
 --shadow-mode {relief,vegetation,both}      # shadow type (default: both)
 --direction {CW,CCW,both}        # simulated travel direction (default: both)
@@ -392,7 +393,7 @@ shadow sweeps across the hillside as the sun moves.
 ### Graphical interface
 
 Form in the browser: GPX choice, start date and time, elevation source
-(SRTM / Copernicus / IGN ALTI / IGN LiDAR HD), analysis type (sun/shade or
+(Copernicus / SRTM / IGN ALTI / IGN LiDAR HD), analysis type (sun/shade or
 slope), shadow type and options. In slope mode the shadow-only fields are hidden.
 
 | Sun / shade analysis | Slope analysis (from DEM) |
@@ -437,5 +438,5 @@ Data and tools:
 - **IGN** — BD ALTI, RGE ALTI, LiDAR HD (Etalab 2.0 license)
 - **NASA / USGS** — SRTM; **Copernicus** — DEM GLO-30
 - **ESA WorldCover** — land cover / vegetation
-- Libraries: pysolar, pyproj, rasterio, shapely, numpy, pandas, gpxpy,
+- Libraries: pysolar, pyproj, rasterio, shapely, numpy, gpxpy,
   simplekml, timezonefinder, pystray, Pillow, numba, nico579-commons.

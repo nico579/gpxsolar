@@ -32,7 +32,6 @@ from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_submodules,
     collect_dynamic_libs,
-    collect_all,
 )
 
 IS_LINUX = sys.platform.startswith("linux")
@@ -164,21 +163,8 @@ try:
 except Exception:
     pass
 
-# ── pandas : moteurs C ────────────────────────────────────────────────────────
-hiddenimports += [
-    "pandas._libs.tslibs.np_datetime",
-    "pandas._libs.tslibs.nattype",
-]
-
 # ── gpxpy : parseur XML interne ───────────────────────────────────────────────
 hiddenimports += ["gpxpy.geo", "gpxpy.parser"]
-
-# ── py7zr (archives IGN BDALTI/RGEALTI — lazy) ───────────────────────────────
-try:
-    d, b, h = collect_all("py7zr")
-    datas += d; binaries += b; hiddenimports += h
-except Exception:
-    pass
 
 # ── PIL : codecs image (PNG pour overlay KML) ─────────────────────────────────
 hiddenimports += [

@@ -270,6 +270,7 @@ python test_installation.py # ménage de l'ancien lanceur, désinstallation
 python test_maj_auto.py     # mise à jour automatique, côté gpxsolar
 python test_serve_web.py    # interface web : serveur, instances, pont JS
 python test_page_navigateur.py  # la page dans un vrai navigateur (Playwright)
+python test_sources.py      # sources d'altitude : dalles, pannes, pente, CSV
 ```
 
 `test_carte_ombre.py` lance le vrai programme, hors ligne, sur un mur et une
@@ -300,6 +301,10 @@ temporaires : ménage de ce qu'un lanceur ≤ 1.4 laissait, jamais le dossier
 d'où tourne le programme, et une désinstallation qui ne supprime jamais le
 programme lui-même.
 
+`test_sources.py` éprouve la lecture de chaque source d'altitude sur des dalles
+écrites par le test, et ce qui se passe quand un serveur ne répond pas. Que les
+vrais serveurs répondent se vérifie avec `smoke_gpxsolar.py` (réseau requis).
+
 La CI (`.github/workflows/ci.yml`) les exécute sur les 3 OS à chaque push
 touchant `gpxsolar.py`, un module `_*.py`, un des fichiers de tests ou
 `deploy.py`. Le binaire construit, lui, est éprouvé par `exe_smoke.py` dans
@@ -313,15 +318,21 @@ qu'il les modifie volontairement), rejouer la trace témoin
 
 ```bash
 python gpxsolar.py --bootstrap=none --gpx 2026-05-16_13-31.gpx \
-    --date 16/05/2026 --time 13:31 --dem-source srtm1 --direction CW \
+    --date 16/05/2026 --time 13:31 --dem-source copernicus --direction CW \
     --generate-shadow-map --output temoin.csv
 ```
 
-Valeurs de référence (code de juillet 2026) :
+Valeurs de référence (code de décembre 2026) :
 
-| Dist. totale | Durée | % Soleil | % Relief | % Végét. | % R+V | % Nuit |
-|--------------|---------|------|-----|------|------|-----|
-| 2,71 km | 0:50:04 | 12,5 | 0,0 | 69,6 | 17,9 | 0,0 |
+| `--dem-source` | Dist. totale | Durée | % Soleil | % Relief | % Végét. | % R+V | % Nuit |
+|--------------|--------------|---------|------|-----|------|------|-----|
+| `copernicus` | 2,71 km | 0:39:07 | 14,4 | 0,0 | 85,6 | 0,0 | 0,0 |
+| `srtm1` | 2,71 km | 0:34:46 | 15,0 | 0,0 | 85,0 | 0,0 | 0,0 |
+
+Jusqu'à la 1.14, le témoin `srtm1` donnait 0:50:04 : la pente y était mesurée
+sur 30 m, avec des dalles qui n'ont qu'un point tous les 90 m hors des
+États-Unis. Pour juger ces durées : `ign_rgealti_5m` donne 0:43:42 (relevé en
+décembre 2026, l'IGN met ses données à jour).
 
 Notes :
 

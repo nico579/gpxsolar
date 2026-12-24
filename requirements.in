@@ -14,7 +14,6 @@ pytz
 srtm.py
 pysolar
 gpxpy
-pandas
 requests
 numpy
 timezonefinder
@@ -44,6 +43,3 @@ jeepney; sys_platform == "linux"
 # sur ce seul système, en NumPy pur, comme avant le verrou (son installation y
 # échouait déjà, « reduced functionality »).
 numba ; sys_platform != 'darwin' or platform_machine != 'x86_64'
-
-# Extraction des archives .7z de l'IGN (BD ALTI, RGE ALTI)
-py7zr

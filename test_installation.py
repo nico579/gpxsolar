@@ -278,8 +278,8 @@ class Dependances(unittest.TestCase):
 
     def test_dependances_directes_sans_versions_ni_marqueurs(self):
         noms = _amorcage.dependances_directes(RACINE / "requirements.in", conditionnelles=True)
-        for attendu in ("pytz", "srtm.py", "pysolar", "pandas", "rasterio", "pystray",
-                        "nico579-commons", "numba", "py7zr"):
+        for attendu in ("pytz", "srtm.py", "pysolar", "rasterio", "pystray",
+                        "nico579-commons", "numba"):
             self.assertIn(attendu, noms)
         for nom in noms:
             self.assertRegex(nom, r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
