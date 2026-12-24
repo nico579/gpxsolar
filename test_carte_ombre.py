@@ -7,21 +7,35 @@ des dalles d'altitude et de végétation écrites par le test. Le terrain est
 choisi pour que l'ombre se calcule à la main : un mur d'est en ouest, et le
 soleil de midi en décembre, plein sud.
 
+La seconde moitié éprouve le moteur directement : un bloc en échec, un arrêt
+demandé, la végétation lue par plusieurs threads.
+
 Exécution : python test_carte_ombre.py
 """
+import concurrent.futures
 import math
 import os
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import rasterio
 from rasterio.transform import from_origin
 
+# Avant tout import de gpxsolar : ni venv créé, ni dossier de l'utilisateur.
+os.environ["GPXSOLAR_BOOTSTRAP"] = "none"
+if not os.environ.get("GPXSOLAR_HOME"):
+    os.environ["GPXSOLAR_HOME"] = tempfile.mkdtemp(prefix="gpxsolar-tests-")
+
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
 M_PAR_DEGRE = 111_120.0
 LAT_MUR = 44.5            # bord nord du mur
@@ -124,6 +138,84 @@ class CarteParLeProgramme(unittest.TestCase):
         self.assertGreater(part(relief, 40, OMBRE_MUR - 50), 0.99, "au pied nord du mur, l'ombre")
         self.assertGreater(part(soleil, OMBRE_MUR + 50, FORET[0] - 50), 0.99, "au-delà, le soleil")
         self.assertGreater(part(vegetation, FORET[0] + 50, FORET[1] - 50), 0.99, "dans la forêt")
+
+
+class MoteurDeLaCarte(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            with mock.patch.object(sys, "argv", ["gpxsolar.py"]):
+                import gpxsolar
+        except SystemExit:
+            raise unittest.SkipTest("dépendances critiques absentes de ce Python") from None
+        cls.moteur = gpxsolar
+
+    def setUp(self):
+        temporaire = tempfile.TemporaryDirectory(prefix="gpxsolar-moteur-")
+        self.addCleanup(temporaire.cleanup)
+        self.dossier = Path(temporaire.name)
+
+    def carte(self, calcul_du_bloc):
+        """Une carte de 80 blocs et deux workers, au calcul de bloc remplacé."""
+        donnees = [{"point": types.SimpleNamespace(
+            latitude=44.5, longitude=5.5 + i * 0.02,
+            time=datetime(2026, 12, 21, 12, i, tzinfo=timezone.utc))} for i in range(2)]
+        altitudes = types.SimpleNamespace(log=lambda *a: None, coverage_report=lambda: (0, 0))
+        with mock.patch.object(self.moteur, "process_block", calcul_du_bloc):
+            self.moteur.compute_shadow_geotiff(
+                donnees, altitudes, "relief", 5.0, str(self.dossier / "carte.tif"),
+                num_workers=2, margin_meters=5000)
+
+    def test_un_bloc_en_echec_arrete_la_carte(self):
+        calcules = []
+
+        def bloc(args):
+            i, j, largeur, hauteur = args[:4]
+            calcules.append((i, j))
+            if len(calcules) == 3:
+                raise RuntimeError("dalle illisible")
+            time.sleep(0.01)
+            return i, j, np.zeros((hauteur, largeur), dtype=np.uint8)
+        with self.assertRaisesRegex(RuntimeError, "dalle illisible"):
+            self.carte(bloc)
+        self.assertLess(len(calcules), 20, "les autres blocs ont été calculés pour rien")
+        self.assertEqual(list(self.dossier.iterdir()), [], "la carte partielle est restée")
+
+    def test_un_arret_demande_ne_laisse_rien(self):
+        self.addCleanup(self.moteur.CANCEL_EVENT.clear)
+
+        def bloc(args):
+            i, j, largeur, hauteur = args[:4]
+            self.moteur.CANCEL_EVENT.set()
+            return i, j, np.zeros((hauteur, largeur), dtype=np.uint8)
+        with self.assertRaises(self.moteur.CalculationCancelled):
+            self.carte(bloc)
+        self.assertEqual(list(self.dossier.iterdir()), [])
+
+    def test_vegetation_lue_par_plusieurs_threads(self):
+        n = 3600
+        codes = np.random.default_rng(1).choice(
+            np.array([10, 20, 30, 40, 50, 60, 80], dtype=np.uint8), (n // 4, n // 4))
+        codes = np.kron(codes, np.ones((4, 4), dtype=np.uint8))
+        with rasterio.open(self.dossier / "ESA_WorldCover_10m_2021_v200_N42E003_Map.tif", "w",
+                           driver="GTiff", width=n, height=n, count=1, dtype="uint8",
+                           crs="EPSG:4326", transform=from_origin(3.0, 45.0, 3 / n, 3 / n),
+                           compress="deflate", tiled=True) as dalle:
+            dalle.write(codes, 1)
+        vegetation = self.moteur.VegetationManager(str(self.dossier), auto_download=False)
+        self.addCleanup(lambda: [d["dataset"].close() for d in vegetation.datasets.values()])
+        lignes, colonnes = np.divmod(np.arange(0, n * n, 211), n)
+        lots = [slice(k, None, 48) for k in range(48)]
+
+        def lire(lot):
+            return vegetation.get_vegetation_heights_vec(
+                45.0 - (lignes[lot] + 0.5) * 3 / n, 3.0 + (colonnes[lot] + 0.5) * 3 / n)
+        with concurrent.futures.ThreadPoolExecutor(8) as executeur:
+            lues = list(executeur.map(lire, lots))
+        for lot, hauteurs in zip(lots, lues):
+            attendues = self.moteur.wc_to_height(codes[lignes[lot], colonnes[lot]])
+            self.assertTrue(np.array_equal(hauteurs, attendues))
 
 
 if __name__ == "__main__":
