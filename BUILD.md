@@ -329,7 +329,7 @@ Valeurs de référence (code de décembre 2026) :
 | `copernicus` | 2,71 km | 0:39:07 | 14,4 | 0,0 | 85,6 | 0,0 | 0,0 |
 | `srtm1` | 2,71 km | 0:34:46 | 15,0 | 0,0 | 85,0 | 0,0 | 0,0 |
 
-Jusqu'à la 1.15, le témoin `srtm1` donnait 0:50:04 : la pente y était mesurée
+Jusqu'à la 1.14, le témoin `srtm1` donnait 0:50:04 : la pente y était mesurée
 sur 30 m, avec des dalles qui n'ont qu'un point tous les 90 m hors des
 États-Unis. Pour juger ces durées : `ign_rgealti_5m` donne 0:43:42 (relevé en
 décembre 2026, l'IGN met ses données à jour).

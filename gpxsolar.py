@@ -1904,7 +1904,7 @@ class HGTDataManager:
     }
     VIDE_SRTM = -32768
     # MNT de l'IGN : couche du WMS Géoplateforme et pixels par dalle de 1 km.
-    # Jusqu'à la 1.15, « RGE ALTI » demandait par erreur la couche BD ALTI, et
+    # Jusqu'à la 1.14, « RGE ALTI » demandait par erreur la couche BD ALTI, et
     # les deux sources se partageaient les mêmes fichiers de dalles.
     COUCHES_IGN = {
         'ign_rgealti_5m': ("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES", 200),
