@@ -4966,6 +4966,7 @@ def main_serve_gui(args, options):
             "tile_legend": TILE_LEGEND,
             "time_options": generate_time_options(),
             "historique": load_history(),
+            "calcul": journal.suite()["calcul"],   # le dernier, fini ou non
             "lang": load_lang(),   # None = auto-détection JS (navigator.language)
         }
 

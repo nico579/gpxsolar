@@ -187,6 +187,7 @@ function initFromData(d) {
   buildLegend('legend-slope', d.slope_legend || []);
   buildLegend('legend-tile',  d.tile_legend || []);
   loadDefaults(d.defaults || {});
+  _calcul = d.calcul || '';   // connu avant le premier clic sur « Lancer »
   buildHistorique(d.historique || []);
   ajouterLigneLog(t('log.init1'), 'dim');
   ajouterLigneLog(t('log.init2'), 'dim');
@@ -809,12 +810,16 @@ async function lancer() {
 
   _precedent = _calcul;
   afficherEnCours();
+  const stop = document.getElementById('btn-stop');
+  stop.disabled = true;   // rien à arrêter avant que le serveur ait répondu
   try {
     const res = await api.launch(cfg);
     if (res && res.error) {
       alert(res.error);
       btnReset();
       _running = false;
+    } else {
+      stop.disabled = !_running;
     }
   } catch(e) {
     alert(t('launcherr') + e);
@@ -827,10 +832,12 @@ async function arreter() {
   // actif : pollOnce détecte la fin réelle (code 130) et réarme les boutons.
   // Un process tué est mort sans ambiguïté, donc relancer ne répond jamais à
   // tort « un calcul est déjà en cours ».
-  try { await api.stop(); } catch(e) {}
+  // L'attente s'affiche avant l'appel : le journal annonce parfois la fin avant
+  // que le serveur ait répondu, et elle effacerait « Arrêté ».
   document.getElementById('btn-stop').disabled = true;
   document.getElementById('log-status').textContent = t('stopping');
   document.getElementById('footer-status').textContent = t('stopping');
+  try { await api.stop(); } catch(e) {}
 }
 
 function btnReset() {

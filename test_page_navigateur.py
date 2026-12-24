@@ -122,9 +122,16 @@ class PageGpxsolar(unittest.TestCase):
         self.page.on("response", lambda r: self.erreurs.append(f"HTTP {r.status} {r.url}")
                      if r.status >= 400 else None)
         self.page.goto(self.adresse)
-        expect(self.page.locator("#btn-run")).to_be_visible()
+        self.attendre_prete()
+
+    def attendre_prete(self):
+        # Les sources d'altitude arrivent avec les réglages (/api/init), qui
+        # effaceraient ce qu'un test aurait déjà saisi.
+        expect(self.page.locator("label[for=dem-copernicus]")).to_be_visible()
 
     def tearDown(self):
+        # Une réponse encore retenue par un test en échec ne compte pas au suivant.
+        self.page.unroute_all(behavior="ignoreErrors")
         self.contexte.close()
         self.assertEqual(self.erreurs, [])
 
@@ -239,6 +246,22 @@ class PageGpxsolar(unittest.TestCase):
         expect(second.locator("#log-status")).to_have_text("⚠ Arrêté")
         second.close()
 
+    def repondre_en_retard(self, route):
+        reponse = route.fetch()
+        self.page.wait_for_timeout(400)
+        route.fulfill(response=reponse)
+
+    def test_un_arret_confirme_apres_coup_reste_un_arret(self):
+        # Tuer les processus prend du temps : le journal annonce parfois la fin
+        # avant que le serveur ait répondu à « Arrêter ».
+        self.lancer()
+        self.attendre_en_cours()
+        self.page.route("**/api/stop", self.repondre_en_retard)
+        with self.page.expect_response("**/api/stop"):
+            self.arreter_le_calcul()
+        self.page.wait_for_timeout(100)
+        expect(self.page.locator("#log-status")).to_have_text("⚠ Arrêté", timeout=1)
+
     def test_une_relance_n_est_pas_prise_pour_la_fin_du_calcul_precedent(self):
         self.lancer()
         self.attendre_en_cours()
@@ -248,12 +271,19 @@ class PageGpxsolar(unittest.TestCase):
             self.page.wait_for_timeout(1000)   # quatre sondages du journal
             route.continue_()
         self.page.route("**/api/launch", lent)
-        self.page.locator("#btn-run").click()
-        self.page.wait_for_timeout(700)
-        expect(self.page.locator("#btn-run")).to_be_disabled()
-        self.page.wait_for_timeout(1000)
-        self.attendre_en_cours()
-        self.arreter_le_calcul()
+        for rechargee in (False, True):
+            with self.subTest(rechargee=rechargee):
+                if rechargee:   # et n'ayant encore rien reçu du journal
+                    self.page.route("**/api/poll-log?*", self.repondre_en_retard, times=1)
+                    self.page.reload()
+                    self.attendre_prete()
+                self.page.locator("#btn-run").click()
+                self.page.wait_for_timeout(700)
+                expect(self.page.locator("#btn-run")).to_be_disabled(timeout=1)
+                expect(self.page.locator("#btn-stop")).to_be_disabled(timeout=1)
+                self.page.wait_for_timeout(1000)
+                self.attendre_en_cours()
+                self.arreter_le_calcul()
 
     def test_un_nombre_a_corriger_est_montre_sur_place(self):
         marge = self.page.locator("#f-margin-meters")
