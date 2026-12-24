@@ -144,6 +144,15 @@ class PageGpxsolar(unittest.TestCase):
         self.page.locator("#btn-hist").click()
         expect(self.page.locator("#panneau-hist")).to_be_hidden()
 
+    def test_la_largeur_de_trace_part_avec_les_reglages(self):
+        largeur = self.page.get_by_label("Largeur de la trace (px)")
+        expect(largeur).to_have_value("8")
+        largeur.fill("12")
+        self.assertEqual(self.page.evaluate("getConfig().line_width"), "12")
+        # Le réglage vaut aussi pour l'analyse de pente.
+        self.page.locator("label[for=an-pente]").click()
+        expect(largeur).to_be_visible()
+
     def test_le_serveur_parcourt_les_dossiers(self):
         self.page.locator("#f-gpx + button").click()
         parcours = self.page.locator("#browse-modal")

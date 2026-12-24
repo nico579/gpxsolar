@@ -114,8 +114,8 @@ if (getattr(sys, "frozen", False) and __name__ == "__main__"
 # de la fenêtre GUI et par le tag de release (deploy.py --new-tag la dérive).
 # Le bump se fait ICI, nulle part ailleurs : avant, la chaîne argparse et
 # APP_VERSION étaient deux littéraux libres de diverger.
-VERSION      = "1.14.4"
-VERSION_DATE = "2026-09"
+VERSION      = "1.15.0"
+VERSION_DATE = "2026-12"
 
 
 # Dépendances : déclarées une seule fois, dans requirements.in, et installées
@@ -485,6 +485,8 @@ HISTORY_MAX_ENTRIES = 30
 # (parallel=True) sature déjà les cœurs → au-delà de cpu_count on sur-souscrit
 # (mesuré : sur 4 cœurs, w=4 bat w=8). cpu_count est donc un défaut sain.
 DEFAULT_NUM_WORKERS = os.cpu_count() or 4
+# Largeur de la trace dans le KML, en pixels (4 jusqu'à la 1.14 : trop fin).
+DEFAULT_LINE_WIDTH = 8
 WGS84_A = 6378137.0
 WGS84_F = 1 / 298.257223563
 WGS84_E2 = 2 * WGS84_F - WGS84_F**2
@@ -3951,7 +3953,7 @@ def extend_to_sun(lat, lon, alt, sun_az, sun_alt):
 
     return lon2, lat2, alt2
 
-def create_kml_file(original_path, processed_data, passage_interval_min=0, local_tz=None, hgt_manager=None, visualize_tiles=False, visualize_sun_rays=False, sun_ray_interval=20, analysis_type='ombre_soleil', show_slope_arrows=False):
+def create_kml_file(original_path, processed_data, passage_interval_min=0, local_tz=None, hgt_manager=None, visualize_tiles=False, visualize_sun_rays=False, sun_ray_interval=20, analysis_type='ombre_soleil', show_slope_arrows=False, line_width=DEFAULT_LINE_WIDTH):
     if not SIMPLEKML_AVAILABLE:
         logging.error("The 'simplekml' library is required to create KML files.")
         return None
@@ -3960,9 +3962,9 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
 
     # Définition des styles partagés pour la trace
     style_map_def = {
-        'sun': ('ff00ffff', 4), 'relief': ('ffa0a0a0', 4),
-        'vegetation': ('ff009900', 4), 'relief_veg': ('ff152aa5', 4),
-        'night': ('ff000000', 4), 'inconnu': ('ff888888', 2)
+        'sun': ('ff00ffff', line_width), 'relief': ('ffa0a0a0', line_width),
+        'vegetation': ('ff009900', line_width), 'relief_veg': ('ff152aa5', line_width),
+        'night': ('ff000000', line_width), 'inconnu': ('ff888888', line_width / 2)
     }
     
     shared_styles = {}
@@ -4023,11 +4025,11 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
     elif analysis_type == 'pente':
         # Définition des styles pour la pente (schéma séquentiel basé sur la valeur absolue)
         slope_style_map = {
-            'extreme': ('ff00008b', 5), # Rouge Foncé (> 30%)
-            'vsteep': ('ff0000ff', 4),  # Rouge (20-30%)
-            'steep': ('ff0080ff', 4),   # Orange (10-20%)
-            'moderate': ('ff00ffff', 4),# Jaune (5-10%)
-            'low': ('ff00ff00', 4)      # Vert (0-5%)
+            'extreme': ('ff00008b', line_width * 1.25), # Rouge Foncé (> 30%)
+            'vsteep': ('ff0000ff', line_width),  # Rouge (20-30%)
+            'steep': ('ff0080ff', line_width),   # Orange (10-20%)
+            'moderate': ('ff00ffff', line_width),# Jaune (5-10%)
+            'low': ('ff00ff00', line_width)      # Vert (0-5%)
         }
         
         shared_slope_styles = {}
@@ -4397,7 +4399,7 @@ def profile_run_gui_process(*args_for_run_gui_process, **kwargs_for_run_gui_proc
     
     return result
 
-def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resolution, max_distance, shadow_mode, direction, open_gpx_after_calc, tz_finder, output_default, log_func, progress_callback, args, batch_size, passage_interval_min, solar_step_s, visualize_tiles, generate_shadow_map=False, num_workers=4, margin_meters=500, visualize_sun_rays=False, sun_ray_interval=20, analysis_type='ombre_soleil', show_slope_arrows=False):
+def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resolution, max_distance, shadow_mode, direction, open_gpx_after_calc, tz_finder, output_default, log_func, progress_callback, args, batch_size, passage_interval_min, solar_step_s, visualize_tiles, generate_shadow_map=False, num_workers=4, margin_meters=500, visualize_sun_rays=False, sun_ray_interval=20, analysis_type='ombre_soleil', show_slope_arrows=False, line_width=DEFAULT_LINE_WIDTH):
 
     try:
 
@@ -4539,7 +4541,8 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
                 visualize_tiles=visualize_tiles, visualize_sun_rays=visualize_sun_rays, 
                 sun_ray_interval=sun_ray_interval,
                 analysis_type=analysis_type,
-                show_slope_arrows=show_slope_arrows
+                show_slope_arrows=show_slope_arrows,
+                line_width=line_width
             )
 
             shadow_map_tif_path = None # Initialiser ici
@@ -5146,6 +5149,7 @@ def main_serve_gui(args, options):
             'visualize_sun_rays': bool(config.get('visualize_sun_rays', False)),
             'sun_ray_interval': str(config.get('sun_ray_interval', '20')),
             'show_slope_arrows': bool(config.get('show_slope_arrows', False)),
+            'line_width': str(config.get('line_width', DEFAULT_LINE_WIDTH)),
         }
 
     class Api:
@@ -5219,6 +5223,7 @@ def main_serve_gui(args, options):
                 "--margin-meters", str(c['margin_meters']),
                 "--sun-ray-interval", str(c['sun_ray_interval']),
                 "--passage-interval-min", str(c['passage_interval_min']),
+                "--line-width", str(c['line_width']),
                 "--output", args.output,
                 "--hgt-dir", args.hgt_dir,
                 "--vegetation-dir", args.vegetation_dir,
@@ -5281,6 +5286,7 @@ def main_serve_gui(args, options):
                     'visualize_sun_rays': bool(cfg.get('visualize_sun_rays', False)),
                     'sun_ray_interval': str(cfg.get('sun_ray_interval', '20')),
                     'show_slope_arrows': bool(cfg.get('show_slope_arrows', False)),
+                    'line_width': str(cfg.get('line_width', DEFAULT_LINE_WIDTH)),
                 }
                 save_config(new_config)
             except Exception as e:
@@ -5650,6 +5656,7 @@ def run_headless(args, tz_finder):
             int(args.sun_ray_interval),
             args.analysis_type,
             bool(args.show_slope_arrows),
+            args.line_width,
         )
     except Exception as e:
         logging.error(f"FATAL ERROR: {e}")
@@ -5784,6 +5791,8 @@ def main():
                          help='Draw travel-direction arrows on the slope-coloured KML.')
     grp_cli.add_argument('--sun-ray-interval', type=positive_int, default=20,
                          help='Interval between sun rays (default: 20).')
+    grp_cli.add_argument('--line-width', type=positive_int, default=DEFAULT_LINE_WIDTH,
+                         help=f'Track width in the KML, in pixels (default: {DEFAULT_LINE_WIDTH}).')
     grp_cli.add_argument('--batch-size', type=positive_int, default=256,
                          help='Computation batch size (default: 256).')
     grp_cli.add_argument('--solar-step-s', type=positive_int, default=60,
