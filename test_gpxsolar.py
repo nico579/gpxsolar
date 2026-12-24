@@ -11,8 +11,8 @@ extrait donc le SOURCE des fonctions pures via ast et on les exécute dans un
 namespace contrôlé avec des stubs. Ça teste le code réellement présent dans
 le fichier, sans ses effets de bord d'import.
 
-Prérequis : numpy (les tests moteur utilisent aussi un stub soleil, pas
-pysolar).
+Prérequis : numpy, et simplekml pour le KML de la trace (les tests moteur
+utilisent aussi un stub soleil, pas pysolar).
 """
 import ast
 import math
@@ -38,6 +38,7 @@ _WANTED = {
     "get_meters_per_degree_wgs84", "get_meters_per_degree_wgs84_vec",
     "compute_ray_intersections_detailed", "get_sun_blocking_type_vec",
     "extend_to_sun", "solar_altaz_cached", "_q_time", "_q_coord",
+    "create_kml_file",
 }
 
 
@@ -307,6 +308,39 @@ def test_extend_to_sun_heads_toward_azimuth():
         assert alt2 > 100.0, "le rayon vers le soleil doit monter"
     # Soleil sous l'horizon : pas de rayon.
     assert ns["extend_to_sun"](45.0, 6.0, 100.0, 180.0, -1.0) is None
+
+
+# ---------------------------------------------------------------------------
+# Largeur de la trace dans le KML
+# ---------------------------------------------------------------------------
+
+def _largeurs_kml(analysis_type, **options):
+    import logging
+    import re
+    from types import SimpleNamespace
+
+    import simplekml
+
+    ns = _load(_make_ns(simplekml=simplekml, SIMPLEKML_AVAILABLE=True, os=os,
+                        logging=logging, DEFAULT_LINE_WIDTH=8), "create_kml_file")
+    statuts = ("SUN", "SUN", "RELIEF", "RELIEF", "INCONNU", "INCONNU")
+    pentes = (2, 2, 15, 15, 40, 40)
+    donnees = [{"point": SimpleNamespace(longitude=6 + i / 1000, latitude=45.0,
+                                         elevation=100.0, time=None),
+                "status": s, "slope_percent": p}
+               for i, (s, p) in enumerate(zip(statuts, pentes))]
+    kml = ns["create_kml_file"]("trace.gpx", donnees,
+                                analysis_type=analysis_type, **options)
+    return sorted(float(v) for v in re.findall(r"<width>([^<]+)</width>", kml.kml()))
+
+
+def test_largeur_trace_kml():
+    # Statut inconnu : moitié ; pente extrême : un quart de plus.
+    assert _largeurs_kml("ombre_soleil") == [4, 8, 8]
+    assert _largeurs_kml("pente") == [8, 8, 10]
+    # À 4, on retrouve les largeurs d'avant le réglage.
+    assert _largeurs_kml("ombre_soleil", line_width=4) == [2, 4, 4]
+    assert _largeurs_kml("pente", line_width=4) == [4, 4, 5]
 
 
 # ---------------------------------------------------------------------------

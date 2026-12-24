@@ -123,9 +123,10 @@ jobs:
 
       - name: Tests de caractérisation (test_gpxsolar.py)
         # Extraction ast des fonctions pures, pas d'import du module : ne
-        # dépend que de numpy (déjà installé ci-dessus). Couvre bilinéaire,
-        # antiméridien, clé du cache solaire, moteur de ray-tracing (chunké
-        # vs référence point à point) et géométrie des rayons KML.
+        # dépend que de numpy et simplekml (déjà installés ci-dessus). Couvre
+        # bilinéaire, antiméridien, clé du cache solaire, moteur de
+        # ray-tracing (chunké vs référence point à point), géométrie des
+        # rayons et largeur de la trace dans le KML.
         run: python test_gpxsolar.py
 
       - name: Installation et ménage de l'ancien lanceur (test_installation.py)
