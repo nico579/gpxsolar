@@ -163,9 +163,8 @@ l'ancienne.
 ### Déploiement en une commande : `deploy.py`
 
 Ce dossier de travail est le dépôt GitHub lui-même. `deploy.py` y lance les
-tests hors réseau de la CI (`test_gpxsolar.py`, `test_dossiers.py`,
-`test_installation.py`, `test_serve_web.py`) et `ruff`, commit, pousse sur
-`main` et, avec `--new-tag`, pose le tag
+tests hors réseau de la CI (tous les `test_*.py` du dossier) et `ruff`, commit,
+pousse sur `main` et, avec `--new-tag`, pose le tag
 `v<VERSION>` qui déclenche `release.yml`, dont il suit le build.
 
 ```bash
@@ -268,6 +267,7 @@ pytest test_gpxsolar.py     # équivalent via pytest
 python test_carte_ombre.py  # le programme entier, sur un terrain fabriqué
 python test_dossiers.py     # dossiers d'état et de sorties (unittest)
 python test_installation.py # ménage de l'ancien lanceur, désinstallation
+python test_maj_auto.py     # mise à jour automatique, côté gpxsolar
 python test_serve_web.py    # interface web : serveur, instances, pont JS
 python test_page_navigateur.py  # la page dans un vrai navigateur (Playwright)
 ```

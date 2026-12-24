@@ -989,15 +989,15 @@ def _q_time(dtutc, step_s=SOLAR_ROUND_SEC):
     ts = int(dtutc.timestamp())
     return ts - (ts % step_s)
 
+def _milieu_du_pas(ts_q, step_s):
+    return datetime.fromtimestamp(ts_q + step_s / 2.0, tz=pytz.utc)
+
 def _q_coord(x, step=SOLAR_ROUND_DEG):
     return round(x / step) * step
 
 def _q_coord_int(x, precision_factor=1e5):
     # Quantifie une coordonnée flottante en un entier pour la clé de cache
     return int(x * precision_factor + 0.5)
-
-def _milieu_du_pas(ts_q, step_s):
-    return datetime.fromtimestamp(ts_q + step_s / 2.0, tz=pytz.utc)
 
 def solar_altaz_cached(lat, lon, dtutc, step_s=SOLAR_ROUND_SEC):
     """Cache solaire quantifié temporellement et spatialement.

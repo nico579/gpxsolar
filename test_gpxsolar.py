@@ -34,11 +34,11 @@ SOLAR_ROUND_SEC = 600
 SOLAR_ROUND_DEG = 2e-2
 
 _WANTED = {
+    "_milieu_du_pas", "solar_altaz_cached_vec", "_groupes",
     "_bilinear_sample_raster", "adaptive_distances", "equirect_m_vec",
     "get_meters_per_degree_wgs84", "get_meters_per_degree_wgs84_vec",
     "compute_ray_intersections_detailed", "get_sun_blocking_type_vec",
     "extend_to_sun", "solar_altaz_cached", "_q_time", "_q_coord",
-    "_milieu_du_pas", "solar_altaz_cached_vec", "_groupes",
 }
 
 
