@@ -7,7 +7,8 @@ un utilisateur (sans navigateur ni icône, dossier d'état jetable, sans
 amorçage), et Playwright (bibliothèque de Microsoft qui pilote un vrai
 Chromium) charge sa page : aucune erreur JavaScript ni réponse en échec,
 bascule FR / EN, panneau Réglages commun (version, case de démarrage
-automatique), aide, historique et parcours des fichiers par le serveur.
+automatique), aide, historique, parcours des fichiers par le serveur, et
+suivi d'un calcul par une page rechargée.
 
 Sans Playwright, le test est sauté ; la CI l'installe (job « navigateur »).
 
@@ -24,6 +25,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from nico579_commons import serveweb
 
@@ -50,7 +52,17 @@ class PageGpxsolar(unittest.TestCase):
         cls.dossier = tempfile.TemporaryDirectory()
         cls.journal = open(Path(cls.dossier.name) / "serveur.log", "wb")
         depart = port_libre()
-        environnement = dict(os.environ, GPXSOLAR_HOME=cls.dossier.name, GPXSOLAR_BOOTSTRAP="none")
+        # Un réseau qui accepte les connexions sans jamais répondre : un calcul
+        # qui télécharge une dalle reste en cours aussi longtemps qu'il le faut.
+        cls.reseau = socket.create_server(("127.0.0.1", 0))
+        proxy = "http://127.0.0.1:%d" % cls.reseau.getsockname()[1]
+        environnement = dict(os.environ, GPXSOLAR_HOME=cls.dossier.name, GPXSOLAR_BOOTSTRAP="none",
+                             HTTPS_PROXY=proxy, HTTP_PROXY=proxy, NO_PROXY="127.0.0.1,localhost")
+        cls.trace = Path(cls.dossier.name) / "trace.gpx"
+        cls.trace.write_text('<gpx version="1.1" creator="test" '
+                             'xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+                             '<trkpt lat="44.5" lon="5.5"/><trkpt lat="44.501" lon="5.5"/>'
+                             "</trkseg></trk></gpx>", encoding="utf-8")
         cls.processus = subprocess.Popen(
             [sys.executable, str(RACINE / "gpxsolar.py"), "--serve-gui", "--port", str(depart),
              "--no-browser", "--no-tray"],
@@ -87,6 +99,7 @@ class PageGpxsolar(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.processus.kill()
                 cls.processus.wait()
+        cls.reseau.close()
         cls.journal.close()
         cls.dossier.cleanup()
 
@@ -97,6 +110,9 @@ class PageGpxsolar(unittest.TestCase):
         cls.arreter()
 
     def setUp(self):
+        # Les réglages du test précédent, enregistrés à chaque lancement.
+        for reglages in Path(self.dossier.name).rglob("gpx_analyzer_config.json"):
+            reglages.unlink()
         self.contexte = self.navigateur.new_context(locale="fr-FR", viewport={"width": 1280, "height": 800})
         self.page = self.contexte.new_page()
         self.erreurs = []
@@ -161,6 +177,110 @@ class PageGpxsolar(unittest.TestCase):
         expect(self.page.locator("#browse-list > *").first).to_be_visible()
         parcours.get_by_role("button", name="Fermer").click()
         expect(parcours).to_be_hidden()
+
+    def test_le_parcours_remonte_jusqu_aux_lecteurs(self):
+        # Les réponses d'un serveur Windows, quel que soit le système du test.
+        dossiers = {
+            "": {"path": "C:\\", "parent": "lecteurs:", "dirs": ["Users"], "files": []},
+            "lecteurs:": {"path": "", "parent": None, "dirs": ["C:\\", "D:\\"], "files": []},
+            "D:\\": {"path": "D:\\", "parent": "lecteurs:", "dirs": ["cle-usb"], "files": []}}
+        dossiers["C:\\"] = dossiers[""]
+        self.page.route("**/api/browse-dir?*", lambda route: route.fulfill(
+            json=dossiers[parse_qs(urlparse(route.request.url).query).get("path", [""])[0]]))
+        self.page.locator("#f-gpx + button").click()
+        self.page.locator("#browse-up").click()
+        expect(self.page.locator("#browse-path")).to_have_text("Lecteurs")
+        expect(self.page.locator("#browse-up")).to_be_disabled()
+        self.page.locator("#browse-list > *", has_text="D:").click()
+        expect(self.page.locator("#browse-path")).to_have_text("D:\\")
+        expect(self.page.locator("#browse-list")).to_contain_text("cle-usb")
+
+    # ── Suivi d'un calcul ────────────────────────────────────────────────
+
+    def lancer(self):
+        self.page.locator("#f-gpx").fill(str(self.trace))
+        self.page.locator("#f-date").fill("2026-06-21")
+        self.page.locator("label[for=dem-copernicus]").click()
+        self.page.locator("#btn-run").click()
+
+    def attendre_en_cours(self):
+        expect(self.page.locator("#btn-stop")).to_be_enabled()
+        expect(self.page.locator("#btn-run")).to_be_disabled()
+        expect(self.page.locator("#f-gpx")).to_be_disabled()
+        expect(self.page.locator("#log-content")).to_contain_text("$ ")
+
+    def arreter_le_calcul(self):
+        self.page.locator("#btn-stop").click()
+        expect(self.page.locator("#log-status")).to_have_text("⚠ Arrêté", timeout=20_000)
+        expect(self.page.locator("#btn-run")).to_be_enabled()
+
+    def test_une_page_rechargee_reprend_le_calcul(self):
+        self.lancer()
+        self.attendre_en_cours()
+        lignes = self.page.locator("#log-content span")
+        expect(lignes.filter(has_text="Loading TimezoneFinder")).to_have_count(1, timeout=30_000)
+        self.page.reload()
+        self.attendre_en_cours()
+        expect(lignes.filter(has_text="Loading TimezoneFinder")).to_have_count(1)
+        # Un second onglet voit la même chose, sans rien prendre au premier.
+        second = self.contexte.new_page()
+        second.goto(self.adresse)
+        expect(second.locator("#btn-stop")).to_be_enabled()
+        expect(second.locator("#log-content")).to_contain_text("Loading TimezoneFinder")
+        self.arreter_le_calcul()
+        expect(second.locator("#log-status")).to_have_text("⚠ Arrêté")
+        # Un onglet endormi pendant qu'un autre arrête ce calcul et en fait un
+        # second en entier : il ne doit pas rester sur « En cours ».
+        second.evaluate("clearTimeout(_polling); _precedent = null; afficherEnCours()")
+        self.page.locator("#btn-run").click()
+        self.attendre_en_cours()
+        self.arreter_le_calcul()
+        second.evaluate("boucleDeSondage()")
+        expect(second.locator("#log-status")).to_have_text("⚠ Arrêté")
+        second.close()
+
+    def test_une_relance_n_est_pas_prise_pour_la_fin_du_calcul_precedent(self):
+        self.lancer()
+        self.attendre_en_cours()
+        self.arreter_le_calcul()
+
+        def lent(route):
+            self.page.wait_for_timeout(1000)   # quatre sondages du journal
+            route.continue_()
+        self.page.route("**/api/launch", lent)
+        self.page.locator("#btn-run").click()
+        self.page.wait_for_timeout(700)
+        expect(self.page.locator("#btn-run")).to_be_disabled()
+        self.page.wait_for_timeout(1000)
+        self.attendre_en_cours()
+        self.arreter_le_calcul()
+
+    def test_un_nombre_a_corriger_est_montre_sur_place(self):
+        marge = self.page.locator("#f-margin-meters")
+        for saisie, message in (("", "Nombre attendu"), ("-5", "Au moins 0."), ("2.5", "Nombre entier")):
+            marge.fill(saisie)
+            self.lancer()
+            expect(self.page.locator("#btn-run")).to_be_enabled()
+            self.assertIn(message, marge.evaluate("champ => champ.validationMessage"))
+        # 250 n'est pas un multiple du pas des flèches (100), et convient.
+        marge.fill("250")
+        self.assertEqual(self.page.evaluate("[nombresCorrects(), getConfig().margin_meters]"), [True, "250"])
+        # En mode pente la marge est masquée : elle ne doit plus rien bloquer.
+        marge.fill("")
+        self.page.locator("label[for=an-pente]").click()
+        expect(marge).to_be_hidden()
+        self.assertEqual(self.page.evaluate("[nombresCorrects(), 'margin_meters' in JSON.parse(JSON.stringify(getConfig()))]"),
+                         [True, False])
+
+    def test_un_refus_de_la_ligne_de_commande_est_explique(self):
+        messages = []
+        self.page.on("dialog", lambda boite: (messages.append(boite.message), boite.dismiss()))
+        self.page.evaluate("""gpx => api.launch({gpx_file: gpx, date: '21/06/2026', time: '08:00',
+                                                margin_meters: 'abc'})""", str(self.trace))
+        expect(self.page.locator("#log-status")).to_have_text("✗ Erreur (code 2)", timeout=20_000)
+        self.page.wait_for_timeout(300)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("argument --margin-meters", messages[0])
 
 
 if __name__ == "__main__":

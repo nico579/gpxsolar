@@ -19,7 +19,9 @@ window.api = {
   get_init_data: () => fetch('/api/init').then(r => r.json()),
   get_historique: () => fetch('/api/historique').then(r => r.json()),
   get_last_error: () => fetch('/api/last-error').then(r => r.json()),
-  poll_log: () => fetch('/api/poll-log').then(r => r.json()),
+  // Ce que la page a déjà : le calcul suivi, et le nombre de lignes reçues.
+  poll_log: (calcul, lues) =>
+    fetch('/api/poll-log?' + new URLSearchParams({ calcul, lues })).then(r => r.json()),
 
   launch: (cfg) => _post('/api/launch', cfg),
   stop: () => _post('/api/stop'),

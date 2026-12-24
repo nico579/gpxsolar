@@ -287,7 +287,8 @@ page, le pont `gui/web_bridge.js` et les routes du serveur.
 `test_page_navigateur.py` lance gpxsolar depuis les sources (sans navigateur
 ni icône, dossier d'état jetable) et fait charger sa page par un vrai Chromium,
 piloté par Playwright : aucune erreur JavaScript ni réponse en échec, bascule
-FR / EN, panneau Réglages commun, aide, historique et parcours des fichiers.
+FR / EN, panneau Réglages commun, aide, historique, parcours des fichiers, et
+suivi d'un calcul par une page rechargée ou un second onglet.
 Sans Playwright (`pip install playwright` puis
 `python -m playwright install chromium`), il est sauté ; la CI l'installe.
 
