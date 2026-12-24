@@ -149,13 +149,11 @@ if not logging.getLogger().handlers:
 import argparse
 import traceback
 import math
+import csv
 import json
 import queue
 import threading
-import urllib.parse
 import tempfile
-import shutil
-import re
 import concurrent.futures
 from datetime import datetime, timedelta
 from collections import OrderedDict
@@ -170,22 +168,14 @@ import _dossiers
 import pytz
 # NOTE — imports différés pour accélérer le démarrage GUI :
 #   srtm           (~0.9 s)  : importé à la demande dans HGTDataManager._init_srtm
-#   pandas         (~0.75 s) : importé juste avant la sauvegarde CSV
 #   timezonefinder (~1.1 s)  : importé dans _LazyTimezoneFinder._get()
-# Total économisé : ~2.7 s sur le warm start. Ces modules sont chargés au
+# Total économisé : ~2 s sur le warm start. Ces modules sont chargés au
 # 1er calcul (clic "Lancer"), pas à l'ouverture de la GUI.
 
 import gpxpy
 import gpxpy.gpx
 import requests
 import numpy as np
-
-# Essai d'import de py7zr
-try:
-    import py7zr
-    PY7ZR_AVAILABLE = True
-except ImportError:
-    PY7ZR_AVAILABLE = False
 
 # Essai d'import de pyproj
 try:
@@ -429,12 +419,10 @@ class LRUTileCache:
     (move_to_end) et est appelé par les workers de compute_shadow_geotiff
     pendant qu'un autre thread fait put() — même hazard que celui documenté
     sur _BoundedDictCache, même réponse : un lock interne plutôt que compter
-    sur la discipline des appelants. eviction_callback est appelé HORS lock
-    (pas de risque de deadlock s'il repasse par le cache)."""
+    sur la discipline des appelants."""
     def __init__(self, max_size=20):
         self.cache = OrderedDict()
         self.max_size = max_size
-        self.eviction_callback = None
         self._lock = threading.Lock()
 
     def __contains__(self, key):
@@ -449,16 +437,13 @@ class LRUTileCache:
             return None
 
     def put(self, key, value):
-        evicted = None
         with self._lock:
             # N'évincer que si la clé est NOUVELLE (un simple update de clé
             # existante ne fait pas grossir le cache).
             if key not in self.cache and len(self.cache) >= self.max_size:
-                evicted = self.cache.popitem(last=False)
+                self.cache.popitem(last=False)
             self.cache[key] = value
             self.cache.move_to_end(key)
-        if evicted and self.eviction_callback:
-            self.eviction_callback(*evicted)
 
     def __len__(self):
         with self._lock:
@@ -752,10 +737,6 @@ def _headless_base_cmd() -> list:
         return [sys.executable]
     return [sys.executable, os.path.abspath(__file__)]
 
-# Lock du cache départements (l'ancien TZ_CACHE qu'il protégeait n'existait
-# plus ; seul get_department_from_coords l'utilise).
-DEPARTMENT_CACHE_LOCK = threading.Lock()
-
 # *************************************************************
 # GESTION DE LA CONFIGURATION
 # *************************************************************
@@ -952,10 +933,6 @@ def _q_time(dtutc, step_s=SOLAR_ROUND_SEC):
 def _q_coord(x, step=SOLAR_ROUND_DEG):
     return round(x / step) * step
 
-def _q_coord_int(x, precision_factor=1e5):
-    # Quantifie une coordonnée flottante en un entier pour la clé de cache
-    return int(x * precision_factor + 0.5)
-
 def solar_altaz_cached(lat, lon, dtutc, step_s=SOLAR_ROUND_SEC):
     """Cache solaire quantifié temporellement et spatialement.
     Clé alignée avec solar_altaz_cached_vec pour un cache PARTAGÉ
@@ -1036,59 +1013,6 @@ def solar_altaz_cached_vec(lats, lons, ts, step_s=SOLAR_ROUND_SEC):
 
     return u_alts[inverse], u_azs[inverse]
 
-DEPARTMENT_CACHE = {} # Cache pour les résultats de get_department_from_coords
-
-def get_department_from_coords(lat, lon):
-    cache_key = (_q_coord_int(lat), _q_coord_int(lon))
-    with DEPARTMENT_CACHE_LOCK:
-        if cache_key in DEPARTMENT_CACHE:
-            return DEPARTMENT_CACHE[cache_key]
-
-    # Réseau HORS lock (l'ancienne version tenait le lock global pendant les
-    # requêtes HTTP, elles-mêmes SANS timeout : un serveur muet gelait le
-    # thread pour toujours, lock détenu).
-    dept_code = None
-    try:
-        url = f"https://geo.api.gouv.fr/communes?lat={lat}&lon={lon}"
-        response = requests.get(url, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-
-        if data:
-            # L'API peut retourner plusieurs communes si le point est à une
-            # intersection ; la première est généralement la plus pertinente.
-            commune_info = data[0]
-            department_name = commune_info.get('departement', {}).get('nom')
-            dept_code = commune_info.get('departement', {}).get('code')
-
-            # Si les informations de département ne sont pas directement dans
-            # la commune, il faut parfois faire un appel supplémentaire.
-            if not department_name and 'codeDepartement' in commune_info:
-                dept_url = ("https://geo.api.gouv.fr/departements/"
-                            f"{commune_info['codeDepartement']}")
-                dept_response = requests.get(dept_url, timeout=15)
-                dept_response.raise_for_status()
-                dept_data = dept_response.json()
-                if dept_data:
-                    department_name = dept_data.get('nom')
-                    dept_code = dept_data.get('code')
-
-            if not (department_name and dept_code):
-                logging.warning(f"Cannot find department info for coordinates {lat}, {lon}.")
-                dept_code = None
-        else:
-            logging.warning(f"No municipality found for coordinates {lat}, {lon}.")
-    except requests.exceptions.RequestException as e:
-        logging.warning(f"Cannot reach the Geo API for the department: {e}")
-        dept_code = None
-    except (IndexError, KeyError, ValueError) as e:
-        logging.warning(f"Unexpected response from the Geo API for {lat}, {lon}: {e}")
-        dept_code = None
-
-    # None aussi mis en cache : évite de refaire l'appel pour le même point.
-    with DEPARTMENT_CACHE_LOCK:
-        DEPARTMENT_CACHE[cache_key] = dept_code
-    return dept_code
 
 
 
@@ -1404,11 +1328,17 @@ class LidarManager:
 
     def __init__(self, log_func=print, progress_callback=None, *,
                  layer_map=None, cache_dir="LIDAR_CACHE", cache_prefix="LIDAR",
-                 tile_px=2000):
+                 tile_px=2000, interpolation='nearest', marge_px=0):
         # Paramétrable pour servir aussi le WMS RGE ALTI (mode ombre) : même
         # lazy-load + cache LRU + échantillonnage, en changeant la couche
         # (MNT seul), le répertoire/préfixe de cache (pas de collision avec les
         # tuiles LiDAR HD) et la résolution pixel. Défauts = LiDAR HD inchangé.
+        # À 50 cm le pixel le plus proche suffit ; à 5 ou 25 m, il ferait des
+        # marches d'escalier, comptées comme autant de côtes. Interpoler demande
+        # les pixels voisins : sans `marge_px` autour de chaque dalle, il
+        # resterait une marche à chaque couture.
+        self.interpolation = interpolation
+        self.marge_px = marge_px
         self.log = log_func
         self.progress_callback = progress_callback
         self.layer_map = layer_map if layer_map is not None else dict(self.LAYER_MAP)
@@ -1424,6 +1354,9 @@ class LidarManager:
         self.lock = threading.RLock() # RLock pour les appels imbriqués
         self.downloaded_tiles = set()  # Tuiles téléchargées
         self.used_tiles = set()  # Tuiles effectivement utilisées pour le ray-tracing
+        # (couche, tx, ty) en échec après MAX_RETRIES essais : redemandées au
+        # calcul suivant, pas à chaque bloc de celui-ci.
+        self.missing_tiles = set()
 
         # Couverture altimétrique : compte les échantillons servis SANS donnée
         # réelle (tuile absente/illisible, pixel nodata, point hors grille),
@@ -1596,6 +1529,8 @@ class LidarManager:
         téléchargements : le HTTP est le goulot (I/O réseau), et le tenir sous le
         lock global sérialisait tout. Retourne True si le fichier est présent en
         sortie (déjà là ou fraîchement téléchargé), False sinon."""
+        if (key, tx, ty) in self.missing_tiles:
+            return False
         layer_name = self.layer_map.get(key)
         if not layer_name:
             self.log(f"❌ Error: Couche {key} non reconnue")
@@ -1604,12 +1539,15 @@ class LidarManager:
         if os.path.exists(cache_path):
             return True
 
-        x0, y0 = tx * 1000, ty * 1000
+        marge = 1000 * self.marge_px // self.tile_px   # en mètres
+        cote = self.tile_px + 2 * self.marge_px
+        x0, y0 = tx * 1000 - marge, ty * 1000 - marge
+        x1, y1 = tx * 1000 + 1000 + marge, ty * 1000 + 1000 + marge
         params = {
             'SERVICE': 'WMS', 'VERSION': '1.3.0', 'REQUEST': 'GetMap',
             'LAYERS': layer_name, 'FORMAT': 'image/geotiff', 'CRS': 'EPSG:2154',
-            'BBOX': f"{x0},{y0},{x0+1000},{y0+1000}",
-            'WIDTH': self.tile_px, 'HEIGHT': self.tile_px, 'STYLES': ''
+            'BBOX': f"{x0},{y0},{x1},{y1}",
+            'WIDTH': cote, 'HEIGHT': cote, 'STYLES': ''
         }
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
@@ -1646,18 +1584,14 @@ class LidarManager:
                 self.log(f"  ✓ Tuile {tx},{ty} téléchargée")
                 return True
 
-            except requests.exceptions.Timeout:
-                self.log(f"  ⏱️ Timeout (tentative {attempt}/{self.MAX_RETRIES})")
-                if attempt == self.MAX_RETRIES:
-                    self.log(f"  ❌ Abandon après {self.MAX_RETRIES} tentatives")
-                    return False
             except requests.exceptions.RequestException as e:
-                self.log(f"  ❌ Erreur réseau: {e}")
-                if attempt == self.MAX_RETRIES:
-                    return False
+                self.log(f"  ❌ Tuile {tx},{ty}, tentative {attempt}/{self.MAX_RETRIES} : {e}")
+                if attempt < self.MAX_RETRIES:
+                    time.sleep(attempt)
             except Exception as e:
                 self.log(f"  ❌ Erreur inattendue: {e}")
-                return False
+                break
+        self.missing_tiles.add((key, tx, ty))
         return False
 
     def _ensure_tile_downloaded(self, key, tx, ty):
@@ -1709,6 +1643,25 @@ class LidarManager:
                 raise
         return n_ok
 
+    @staticmethod
+    def _effacer_melanges(data, nodata):
+        """Remet à `nodata` les pixels où le serveur l'a mêlé aux altitudes.
+
+        Il rééchantillonne ses dalles sans mettre à part leur valeur « sans
+        donnée » : au bord de la mer, -99999 et 3 m donnent -281 ou -45000 m, et
+        au large -99999,008. Aucune altitude française n'est sous -100 m ; les
+        mélanges plus discrets sont voisins d'un de ceux-là."""
+        vides = data < -100.0
+        if not vides.any():
+            return
+        colonne = vides.copy()
+        colonne[1:] |= vides[:-1]
+        colonne[:-1] |= vides[1:]
+        carre = colonne.copy()
+        carre[:, 1:] |= colonne[:, :-1]
+        carre[:, :-1] |= colonne[:, 1:]
+        data[carre] = nodata
+
     def _load_tile_to_ram(self, key, tx, ty):
         """
         ✅ LAZY LOADING: Charge une tuile en RAM (télécharge si nécessaire)
@@ -1718,6 +1671,8 @@ class LidarManager:
             
             if self.rasters[key].get(tile_id) is not None:
                 return True
+            if (key, tx, ty) in self.missing_tiles:
+                return False
             
             cache_filename = f"{self.cache_prefix}_{key}_L93_1km_{tx}_{ty}.tif"
             cache_path = os.path.join(self.cache_dir, cache_filename)
@@ -1741,13 +1696,14 @@ class LidarManager:
                 with rasterio.open(cache_path) as ds:
                     data = ds.read(1)
                     trans = ds.transform
-                    nodata = ds.nodata
-                    
+                    nodata = ds.nodata if ds.nodata is not None else -9999
+                    self._effacer_melanges(data, nodata)
+
                     self.rasters[key].put(tile_id, {
                         'data': data,
                         'transform': trans,
                         'inv_transform': ~trans,
-                        'nodata': nodata if nodata is not None else -9999
+                        'nodata': nodata
                     })
                     return True
             except Exception as e:
@@ -1812,12 +1768,12 @@ class LidarManager:
         with self.lock:
             tiles_by_layer = {k: {} for k in present_layers}
             for tx, ty in unique_tiles:
-                self.used_tiles.add((tx, ty))
                 for k in present_layers:
                     if self.rasters[k].get((tx, ty)) is None:
                         self._load_tile_to_ram(k, tx, ty)
                     tile = self.rasters[k].get((tx, ty))
                     if tile is not None:
+                        self.used_tiles.add((tx, ty))
                         tiles_by_layer[k][(tx, ty)] = tile
 
         # --- Extraction lock-free (références capturées, data read-only) ---
@@ -1839,6 +1795,15 @@ class LidarManager:
                 data = tile['data']
                 nodata = tile.get('nodata', -9999)
                 cols_f, rows_f = tile['inv_transform'] * (xs_tile, ys_tile)
+                if self.interpolation == 'bilinear':
+                    # -0.5 : indices coins (~transform) → indices centres.
+                    vals = _bilinear_sample_raster(data, rows_f - 0.5, cols_f - 0.5,
+                                                   nodata=nodata, fallback=np.nan)
+                    vides = np.isnan(vals)
+                    cov_miss += int(np.count_nonzero(vides))
+                    vals[vides] = 0.0
+                    elevs[mask] = vals
+                    continue
                 rows = rows_f.astype(np.int32)
                 cols = cols_f.astype(np.int32)
                 h, w = data.shape
@@ -1864,16 +1829,48 @@ class LidarManager:
 
 
 
+class _DossierSrtm:
+    """Où srtm.py range ses dalles : --hgt-dir, avec celles de Copernicus.
+
+    Sans lui, la bibliothèque les met dans ~/.cache/srtm, en écrivant sur
+    place : un calcul arrêté à ce moment y laisse une dalle tronquée, qui fait
+    échouer tous les suivants."""
+
+    def __init__(self, dossier):
+        self.dossier = Path(dossier)
+
+    def exists(self, file_name):
+        return (self.dossier / file_name).is_file()
+
+    def read(self, file_name):
+        return (self.dossier / file_name).read_bytes()
+
+    def write(self, file_name, contents):
+        partiel = atomique.chemin_part(self.dossier / file_name)
+        partiel.write_bytes(contents)
+        atomique.remplacer(partiel, self.dossier / file_name)
+
+
 class HGTDataManager:
+    # 'resolution' : maille en mètres. Pour le SRTM, _dalle_srtm la relit sur
+    # les dalles chargées : 30 m aux États-Unis, 90 m partout ailleurs.
     SOURCES = {
-        'srtm1': {'name': 'SRTM1', 'precision': 8.5, 'resolution': 30, 'coverage': 'Mondiale (60°N-56°S)'},
-        'copernicus': {'name': 'Copernicus DEM', 'precision': 4.0, 'resolution': 30, 'coverage': 'Mondiale'},
-        'ign_bdalti_25m': {'name': 'IGN BDALTI', 'precision': 1.0, 'resolution': 25, 'coverage': 'France'},
-        'ign_rgealti_5m': {'name': 'IGN RGEALTI', 'precision': 0.5, 'resolution': 5, 'coverage': 'France'},
-        'ign_lidar_hd': {'name': 'IGN LiDAR HD', 'precision': 0.5, 'resolution': 0.5, 'coverage': 'France'},
+        'copernicus': {'name': 'Copernicus DEM', 'resolution': 30},
+        'srtm1': {'name': 'SRTM', 'resolution': 90},
+        'ign_bdalti_25m': {'name': 'IGN BDALTI', 'resolution': 25},
+        'ign_rgealti_5m': {'name': 'IGN RGEALTI', 'resolution': 5},
+        'ign_lidar_hd': {'name': 'IGN LiDAR HD', 'resolution': 0.5},
     }
-    
-    def __init__(self, hgt_dir, vegetation_manager=None, source='srtm1', interpolation='bilinear', analysis_resolution=5.0, 
+    VIDE_SRTM = -32768
+    # MNT de l'IGN : couche du WMS Géoplateforme et pixels par dalle de 1 km.
+    # Jusqu'à la 1.15, « RGE ALTI » demandait par erreur la couche BD ALTI, et
+    # les deux sources se partageaient les mêmes fichiers de dalles.
+    COUCHES_IGN = {
+        'ign_rgealti_5m': ("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES", 200),
+        'ign_bdalti_25m': ("ELEVATION.ELEVATIONGRIDCOVERAGE", 40),
+    }
+
+    def __init__(self, hgt_dir, vegetation_manager=None, source='copernicus', interpolation='bilinear', analysis_resolution=5.0, 
                  max_shadow_distance=1000.0, log_func=print, progress_callback=None, solar_step_s=SOLAR_ROUND_SEC):
         self.hgt_dir = hgt_dir
         self.vegetation_manager = vegetation_manager
@@ -1887,21 +1884,22 @@ class HGTDataManager:
         self._shadowmode_lock = threading.Lock()
 
         self.srtm_data = None
+        self._dalles_srtm = {}   # (lat, lon) du coin sud-ouest -> altitudes, ou None
 
-        self.ign_grid_tiles = {}
         self.lidar_manager = None
         self.wms_dem = None   # DEM WMS RGE ALTI (mode ombre, ign_rgealti/bdalti)
-        self.elevation_cache = {}
         self.elevation_cache_lock = threading.Lock()
-        
-        self.used_tiles = set() # Pour tracer les tuiles utilisées (toutes sources)
-        self.downloaded_tiles_info = set() # AJOUT: Pour tracer toutes les tuiles téléchargées (toutes sources)
-        self.loaded_in_ram_tiles = set() # AJOUT: Pour tracer les tuiles dont les données sont en RAM
 
-        # NOUVEAU: Gestion du cache LRU pour les tuiles HGT (Copernicus, SRTM, IGN non-LiDAR)
+        # Dalles Copernicus et SRTM : un seul worker télécharge à la fois, et
+        # une dalle absente (mer, hors couverture, réseau en panne) n'est
+        # redemandée qu'au calcul suivant.
+        self._verrou_dalles = threading.Lock()
+        self.missing_tiles = set()
+        self.used_tiles = set()   # (source, nom, emprise) des dalles Copernicus et SRTM servies
+
+        # Gestion du cache LRU pour les tuiles Copernicus
         self.MAX_CACHE_SIZE_HGT = 50 # Nombre max de tuiles HGT en RAM
         self.hgt_rasters = LRUTileCache(max_size=self.MAX_CACHE_SIZE_HGT) # Cache LRU pour les données raster des tuiles HGT (clé: tile_key, valeur: {data, transform, nodata})
-        self.hgt_rasters.eviction_callback = self._handle_hgt_eviction
         self.hgt_tile_metadata = {} # Stocke les métadonnées (path, bounds) des tuiles HGT sur disque (clé: tile_key)
 
         # Couverture altimétrique (cf. LidarManager.__init__) : échantillons
@@ -1919,24 +1917,16 @@ class HGTDataManager:
 
         if self.source == 'ign_lidar_hd':
             self.lidar_manager = LidarManager(self.log, self.progress_callback)
-        elif self.source in ('ign_rgealti_5m', 'ign_bdalti_25m'):
-            # DEM via le WMS Géoplateforme (couche ELEVATION.ELEVATIONGRIDCOVERAGE
-            # = RGE ALTI 1 m, altitude float brute) au lieu de l'archive .7z
-            # départementale (endpoint IGN mort depuis la migration cartes.gouv.fr).
-            # Tuiles paresseuses 1 km, mêmes rouages que LiDAR HD. Résolution pixel
-            # selon la source : 5 m (200 px/km) ou 25 m (40 px/km).
+        elif self.source in self.COUCHES_IGN:
+            # Altitudes brutes (float) du WMS Géoplateforme, en dalles de 1 km
+            # à la demande : mêmes rouages que le LiDAR HD.
             if not PYPROJ_AVAILABLE: raise MissingDataError("pyproj non installé.")
             if not RASTERIO_AVAILABLE: raise MissingDataError("rasterio non installé.")
+            couche, pixels = self.COUCHES_IGN[self.source]
             self.wms_dem = LidarManager(
-                self.log, self.progress_callback,
-                layer_map={'mnt': "ELEVATION.ELEVATIONGRIDCOVERAGE"},
-                cache_dir="RGEALTI_CACHE", cache_prefix="RGEALTI",
-                tile_px=200 if self.source == 'ign_rgealti_5m' else 40)
-        elif self.source.startswith('ign_'):
-            if not PYPROJ_AVAILABLE: raise MissingDataError("pyproj non installé.")
-            # Transformer obtenu à la demande via TransformerPool (thread-local),
-            # plus d'instance partagée stockée sur self (cf. _get_ign_elevations_vec).
-
+                self.log, self.progress_callback, layer_map={'mnt': couche},
+                cache_dir="RGEALTI_CACHE", cache_prefix=self.source,
+                tile_px=pixels, interpolation=self.interpolation, marge_px=1)
         else:
              if not os.path.exists(hgt_dir): os.makedirs(hgt_dir)
 
@@ -1953,10 +1943,11 @@ class HGTDataManager:
         with self._shadowmode_lock:
             self._shadowmode = value
 
-    # NOTE : ancienne version non-LRU de _get_ign_elevation supprimée
-    # (était écrasée par la 2e définition ligne ~1980 → dead code).
+    def prepare_lidar_data(self, points, start_time=None, couches=('mnt', 'mnh')):
+        """Précharge les dalles que traverseront les rayons au départ.
 
-    def prepare_lidar_data(self, points, start_time=None):
+        start_time : avec son fuseau, une heure naïve est prise pour de l'UTC.
+        couches : ('mnt',) quand la végétation n'est pas demandée."""
         if not self.lidar_manager: return
         
         # Étape 1: Calcul des tuiles candidates (filtre grossier)
@@ -1993,7 +1984,7 @@ class HGTDataManager:
         # --- Boucle de chargement (adaptée de l'original) ---
         overall_current_progress_start = 5.0
         total_download_progress_range = 45.0
-        total_tiles_to_process = len(final_tiles) * 2 # MNT et MNH
+        total_tiles_to_process = len(final_tiles) * len(couches)
         
         if self.progress_callback:
             self.progress_callback(
@@ -2005,14 +1996,14 @@ class HGTDataManager:
         # Avant, la boucle séquentielle téléchargeait une tuile de 16 Mo à la
         # fois (LiDAR HD = 2000 px × 2 couches) : très long. Idée du jumeau
         # lidar2map (ThreadPoolExecutor pour les téléchargements de tuiles).
-        all_tasks = [(key, tx, ty) for key in ['mnt', 'mnh'] for (tx, ty) in final_tiles]
+        all_tasks = [(key, tx, ty) for key in couches for (tx, ty) in final_tiles]
         self.lidar_manager.prefetch_tiles_parallel(all_tasks)
 
         # Phase 2 : chargement en RAM séquentiel (lecture disque + cache LRU sous
         # lock). Les tuiles sont déjà sur disque (phase 1), donc pas de download
         # ici. Séquentiel car la mutation du cache LRU doit rester sérialisée.
         processed_tiles = 0
-        for key in ['mnt', 'mnh']:
+        for key in couches:
             for tx, ty in final_tiles:
                 check_cancelled()
                 self.lidar_manager._load_tile_to_ram(key, tx, ty)
@@ -2033,25 +2024,6 @@ class HGTDataManager:
                 "Chargement LiDAR terminé. Lazy loading activé."
             )
             
-        # AJOUT: Ajouter toutes les tuiles téléchargées par LidarManager à downloaded_tiles_info
-        tile_size = 1000
-
-        for tx, ty in self.lidar_manager.downloaded_tiles:
-            x0 = tx * tile_size
-            y0 = ty * tile_size
-            self.downloaded_tiles_info.add(('lidar', (tx, ty), (x0, y0, x0 + tile_size, y0 + tile_size)))
-
-
-        # AJOUT: Ajouter toutes les tuiles chargées en RAM par LidarManager à loaded_in_ram_tiles
-        for key, lru_cache_obj in self.lidar_manager.rasters.items():
-            for tile_id, _ in lru_cache_obj.cache.items():
-                tx, ty = tile_id
-                x0 = tx * tile_size
-                y0 = ty * tile_size
-                self.loaded_in_ram_tiles.add(('lidar', tile_id, (x0, y0, x0 + tile_size, y0 + tile_size)))
-
-
-
         self.lidar_manager.enabled = True
         total_loaded = sum(len(v.cache) for v in self.lidar_manager.rasters.values())
         self.log("✓ LiDAR initialisé:")
@@ -2141,29 +2113,9 @@ class HGTDataManager:
             # Mode ombre RGE ALTI/BD ALTI : MNT via tuiles WMS Géoplateforme.
             return self.wms_dem.get_values_vec('mnt', lats, lons)
         
-        if self.source == 'srtm1' and self.srtm_data:
-            # get_elevation → None hors donnée : compté pour coverage_report.
-            # (L'ancien `or 0` confondait au passage une vraie altitude 0.0
-            # avec « pas de donnée », sans la compter nulle part.)
-            raw = [self.srtm_data.get_elevation(lat, lon) for lat, lon in zip(lats, lons)]
-            n_miss = sum(1 for v in raw if v is None)
-            with self._cov_lock:
-                self.cov_missing += n_miss
-                self.cov_total += len(raw)
-            return np.array([0.0 if v is None else float(v) for v in raw])
-        
-        if self.source == 'copernicus':
-            # Implémenter _get_copernicus_elevations_vec
-            return self._get_copernicus_elevations_vec(lats, lons)
-
-        if self.source.startswith('ign_'):
-            # Implémenter _get_ign_elevations_vec
-            return self._get_ign_elevations_vec(lats, lons)
-        
-        # Fallback si aucune source vectorisée n'est disponible (devrait être rare)
-        # Bug fix : self.get_ground_elevation n'existait pas → AttributeError.
-        elevs = [self.get_elevation(lat, lon) for lat, lon in zip(lats, lons)]
-        return np.array(elevs)
+        if self.source == 'srtm1':
+            return self._get_srtm_elevations_vec(lats, lons)
+        return self._get_copernicus_elevations_vec(lats, lons)
 
     def coverage_report(self):
         """(échantillons sans donnée réelle, échantillons servis), agrégé sur
@@ -2211,232 +2163,95 @@ class HGTDataManager:
         return (self.get_ground_elevations_vec(lats, lons),
                 self.get_object_heights_vec(lats, lons))
 
-    def _get_bdalti_download_info(self, department_code):
-        dept_id = department_code.zfill(3) if department_code.isdigit() else department_code
-        base_url = "https://geoservices.ign.fr/telechargement-api/BDALTI"
-        params = {"zone": f"D{dept_id}"}
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-        logging.info(f" > Querying the IGN API (HTML): {base_url} for BDALTI zone={params['zone']}")
-        try:
-            response = requests.get(base_url, params=params, headers=headers, timeout=20)
-            response.raise_for_status()
-            html_content = response.text
-            if not html_content: return None, None
-            matches = re.findall(r'<a\s+(?:[^>]*?\s+)?href="([^"]+\.7z)"', html_content, re.IGNORECASE)
-            if matches:
-                relative_url = matches[0]
-                download_url = urllib.parse.urljoin(response.url, relative_url)
-                archive_name = os.path.basename(download_url)
-                logging.info(f"   - BDALTI URL found (via regex): {download_url}")
-                return download_url, archive_name
-            logging.warning("   - Error: No .7z download link found in the HTML response.")
-            return None, None
-        except Exception as e:
-            logging.error(f"   - Unexpected error retrieving BDALTI info: {e}")
-            return None, None
-    def _get_rgealti_download_info(self, department_code):
-        dept_id = department_code.zfill(3) if department_code.isdigit() else department_code
-        base_url = "https://geoservices.ign.fr/telechargement-api/RGEALTI"
-        params = {"zone": f"D{dept_id}"}
-        headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-        logging.info(f" > Querying the IGN API (HTML): {base_url} for RGEALTI zone={params['zone']}")
-        try:
-            response = requests.get(base_url, params=params, headers=headers, timeout=20)
-            response.raise_for_status()
-            html_content = response.text
-            if not html_content: return None, None
-            search_pattern_in_url = f"d{dept_id.lower()}"
-            matches = re.findall(r'<a\s+(?:[^>]*?\s+)?href="([^"]+\.7z)"', html_content, re.IGNORECASE)
-            for relative_url in matches:
-                url_lower = relative_url.lower()
-                if "rgealti" in url_lower and "5m" in url_lower and search_pattern_in_url in url_lower:
-                    download_url = urllib.parse.urljoin(response.url, relative_url)
-                    archive_name = os.path.basename(download_url)
-                    logging.info(f"   - RGEALTI 5M URL found (via regex): {download_url}")
-                    return download_url, archive_name
-            logging.warning("   - Error: No RGEALTI 5M .7z link found for this department.")
-            return None, None
-        except Exception as e:
-            logging.error(f"   - Unexpected error retrieving RGEALTI info: {e}")
-            return None, None
-    def prepare_bdalti_data(self, department_code):
-        base_ign_dir = './IGN_BDALTI_25M'
-        dept_dir = os.path.join(base_ign_dir, department_code)
-        if os.path.exists(dept_dir) and os.listdir(dept_dir):
-            self._load_ign_asc_tiles(dept_dir)
-            return
-        download_url, archive_name = self._get_bdalti_download_info(department_code)
-        if not download_url or not archive_name: raise MissingDataError(f"Impossible de récupérer les informations de téléchargement BDALTI pour le département {department_code}.")
-        archive_path = os.path.join('.', archive_name)
-        if not os.path.exists(dept_dir): os.makedirs(dept_dir)
-        if not os.path.exists(archive_path): self._download_ign_archive(download_url, archive_path)
-        if os.path.exists(archive_path) and not self._decompress_ign_archive(archive_path, dept_dir):
-            if os.path.exists(dept_dir) and not os.listdir(dept_dir): os.rmdir(dept_dir)
-            raise MissingDataError(f"Echec de la préparation des données BDALTI pour le département {department_code}.")
-        self._load_ign_asc_tiles(dept_dir)
-    def prepare_rgealti_data(self, department_code):
-        base_ign_dir = './IGN_RGEALTI_5M'
-        dept_dir = os.path.join(base_ign_dir, department_code)
-        if os.path.exists(dept_dir) and os.listdir(dept_dir):
-            self._load_ign_asc_tiles(dept_dir)
-            return
-        download_url, archive_name = self._get_rgealti_download_info(department_code)
-        if not download_url or not archive_name: raise MissingDataError(f"Impossible de récupérer les informations de téléchargement RGEALTI 5M pour le département {department_code}.")
-        archive_path = os.path.join('.', archive_name)
-        if not os.path.exists(dept_dir): os.makedirs(dept_dir)
-        if not os.path.exists(archive_path): self._download_ign_archive(download_url, archive_path)
-        if os.path.exists(archive_path) and not self._decompress_ign_archive(archive_path, dept_dir):
-            if os.path.exists(dept_dir) and not os.listdir(dept_dir): os.rmdir(dept_dir)
-            raise MissingDataError(f"Echec de la préparation des données RGEALTI 5M pour le département {department_code}.")
-        self._load_ign_asc_tiles(dept_dir)
-    def _init_srtm(self):
-        os.environ["SRTM1_DIR"] = os.path.abspath(self.hgt_dir)
-        try:
-            import srtm  # import différé (charge ~0.9 s)
-            self.srtm_data = srtm.get_data()
-            # Référencer les tuiles SRTM1 du répertoire pour la visualisation
-            # (l'add avait été perdu : la boucle calculait bbox_srtm pour rien
-            # et visualize_tiles ne montrait jamais rien en source srtm1).
-            for filename in os.listdir(self.hgt_dir):
-                if filename.lower().endswith('.hgt'):
-                    match = re.search(r'([NS])(\d+)([EW])(\d+)', filename)
-                    if match:
-                        lat_sign = 1 if match.group(1) == 'N' else -1
-                        lon_sign = 1 if match.group(3) == 'E' else -1
-                        lat_int = lat_sign * int(match.group(2))
-                        lon_int = lon_sign * int(match.group(4))
-                        # Bornes d'une tuile SRTM1 (1 degré x 1 degré)
-                        bbox_srtm = (float(lon_int), float(lat_int), float(lon_int + 1), float(lat_int + 1))
-                        self.downloaded_tiles_info.add(('srtm1', filename, bbox_srtm))
+    def tuiles_a_dessiner(self):
+        """Dalles à montrer dans le KML : (nom, état, contour lon/lat fermé).
 
-        except Exception as e: logging.error(f"SRTM init error: {e}")
+        État : 'utilisee' par la trace, 'chargee' en mémoire sans avoir servi,
+        ou seulement 'telechargee' (les deux derniers : préchargement LiDAR)."""
+        tuiles = []
+        for _, nom, (ouest, sud, est, nord) in sorted(self.used_tiles):
+            tuiles.append((nom, 'utilisee', [(ouest, sud), (est, sud), (est, nord),
+                                             (ouest, nord), (ouest, sud)]))
+        for mgr in (self.lidar_manager, self.wms_dem):
+            if mgr is None:
+                continue
+            vers_wgs84 = TransformerPool.lambert_to_wgs84()
+            chargees = {t for cache in mgr.rasters.values() for t in cache.cache}
+            for tx, ty in sorted(mgr.used_tiles | chargees | mgr.downloaded_tiles):
+                etat = ('utilisee' if (tx, ty) in mgr.used_tiles else
+                        'chargee' if (tx, ty) in chargees else 'telechargee')
+                contour = [vers_wgs84.transform(x * 1000.0, y * 1000.0) for x, y in
+                           ((tx, ty), (tx + 1, ty), (tx + 1, ty + 1), (tx, ty + 1), (tx, ty))]
+                tuiles.append((f"{mgr.cache_prefix}_{tx}_{ty}", etat, contour))
+        return tuiles
+
+    def _init_srtm(self):
+        import srtm  # import différé (charge ~0.9 s)
+        self.srtm_data = srtm.get_data(file_handler=_DossierSrtm(self.hgt_dir))
+
+    def _dalle_srtm(self, lat_t, lon_t):
+        """Altitudes d'une dalle SRTM de 1°, nord en haut, ou None si elle manque."""
+        cle = (lat_t, lon_t)
+        with self._verrou_dalles:
+            if cle not in self._dalles_srtm:
+                dalle = None
+                try:
+                    fichier = self.srtm_data.get_file(lat_t + 0.5, lon_t + 0.5)
+                except Exception as e:
+                    self.log(f"⚠ Dalle SRTM {lat_t},{lon_t} indisponible : {e}")
+                    fichier = None
+                if fichier is not None:
+                    cote = fichier.square_side
+                    dalle = np.frombuffer(fichier.data, dtype='>i2').reshape(cote, cote).astype(np.int16)
+                    # Mêmes bornes que srtm.py : au-delà, pas de mesure.
+                    dalle[(dalle < -1000) | (dalle > 10000)] = self.VIDE_SRTM
+                    # 1201 points par degré = 90 m, 3601 = 30 m. La première
+                    # dalle fixe la maille, les suivantes peuvent la grossir.
+                    maille = 108000.0 / (cote - 1)
+                    self.resolution = max(maille, self.resolution) if self.used_tiles else maille
+                    self.used_tiles.add(('srtm1', fichier.file_name,
+                                         (float(lon_t), float(lat_t), lon_t + 1.0, lat_t + 1.0)))
+                self._dalles_srtm[cle] = dalle
+            return self._dalles_srtm[cle]
+
+    def _get_srtm_elevations_vec(self, lats, lons):
+        lats = np.asarray(lats, dtype=np.float64)
+        lons = np.asarray(lons, dtype=np.float64)
+        altitudes = np.full(lats.size, np.nan)
+        if lats.size == 0:
+            return altitudes
+        lat_tiles = np.floor(lats).astype(np.int64)
+        lon_tiles = np.floor(lons).astype(np.int64)
+        for lat_t in range(int(lat_tiles.min()), int(lat_tiles.max()) + 1):
+            for lon_t in range(int(lon_tiles.min()), int(lon_tiles.max()) + 1):
+                ici = np.flatnonzero((lat_tiles == lat_t) & (lon_tiles == lon_t))
+                if ici.size == 0:
+                    continue
+                dalle = self._dalle_srtm(lat_t, lon_t)
+                if dalle is None:
+                    continue
+                # Les valeurs sont celles des nœuds de la grille, bords compris
+                # (Copernicus, lui, donne celles du centre des pixels).
+                pas = dalle.shape[0] - 1
+                rows_f = (lat_t + 1 - lats[ici]) * pas
+                cols_f = (lons[ici] - lon_t) * pas
+                if self.interpolation != 'bilinear':
+                    rows_f, cols_f = np.rint(rows_f), np.rint(cols_f)
+                altitudes[ici] = _bilinear_sample_raster(
+                    dalle, rows_f, cols_f, nodata=self.VIDE_SRTM, fallback=np.nan)
+        # 0 m faute de mesure (mer, trou dans la dalle, dalle absente) : compté
+        # pour coverage_report.
+        sans_donnee = np.isnan(altitudes)
+        altitudes[sans_donnee] = 0.0
+        with self._cov_lock:
+            self.cov_missing += int(np.count_nonzero(sans_donnee))
+            self.cov_total += altitudes.size
+        return altitudes
+
     def _init_copernicus(self):
         if not RASTERIO_AVAILABLE:
             logging.warning("rasterio unavailable, Copernicus DEM disabled")
             self.source = 'srtm1'; self._init_srtm()
-
-    def _handle_hgt_eviction(self, evicted_key, evicted_value):
-        """Callback pour l'éviction des tuiles HGT du cache LRU."""
-        # evicted_key est un tuple (source_type, identifier)
-        source_type, identifier = evicted_key
-
-        if source_type == 'copernicus':
-            # identifier est le filename
-            metadata = self.hgt_tile_metadata.get(evicted_key)
-            if metadata:
-                bbox = metadata['bounds']
-                self.loaded_in_ram_tiles.discard(('copernicus', identifier, (bbox.left, bbox.bottom, bbox.right, bbox.top)))
-        elif source_type == 'ign':
-            # identifier est le filepath
-            metadata = self.hgt_tile_metadata.get(evicted_key)
-            if metadata:
-                bbox = metadata['bounds']
-                self.loaded_in_ram_tiles.discard(('ign', identifier, (bbox['xmin'], bbox['ymin'], bbox['xmax'], bbox['ymax'])))
-
-
-    def _download_ign_archive(self, url, path):
-
-        try:
-            # timeout=(connect, read) : read borne l'attente entre deux chunks
-            # (pas la durée totale) — un serveur muet ne gèle plus le thread.
-            response = requests.get(url, stream=True, timeout=(10, 60))
-            response.raise_for_status()
-            total_size = int(response.headers.get('content-length', 0))
-            block_size = 8192 # 8KB
-            downloaded_size = 0
-
-            # Écriture atomique : .part puis os.replace (kill-safe). Une archive
-            # présente est toujours complète, jamais tronquée par un Arrêter.
-            tmp_path = path + ".part"
-            with open(tmp_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=block_size):
-                    check_cancelled()
-                    f.write(chunk)
-                    downloaded_size += len(chunk)
-                    if self.progress_callback and total_size > 0:
-                        progress = (downloaded_size / total_size) * 100
-                        self.progress_callback(50 + progress * 0.05, f"DL IGN {os.path.basename(path)}: {progress:.1f}%")
-            os.replace(tmp_path, path)
-
-        except CalculationCancelled:
-            # Arrêt utilisateur : purger l'archive partielle et PROPAGER.
-            if os.path.exists(path + ".part"):
-                os.remove(path + ".part")
-            raise
-        except Exception as e:
-            logging.error(f"\n✗ IGN archive DL error: {e}")
-            # Purger l'archive partielle : sinon prepare_*_data la voit
-            # exister, saute le re-téléchargement et échoue en boucle sur la
-            # décompression (même filet que Copernicus/WorldCover).
-            if os.path.exists(path + ".part"):
-                os.remove(path + ".part")
-    def _decompress_ign_archive(self, archive_path, dest_dir):
-        if not PY7ZR_AVAILABLE:
-            logging.error("✗ Error: py7zr not installed (pip install py7zr).")
-            return False
-
-        try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                with py7zr.SevenZipFile(archive_path, mode='r') as z: z.extractall(path=tmpdir)
-                asc_files_extracted = 0
-                for root, _, files in os.walk(tmpdir):
-                    for filename in files:
-                        if filename.lower().endswith('.asc'):
-                            src_path = os.path.join(root, filename)
-                            dest_path = os.path.join(dest_dir, filename)
-                            if not os.path.exists(dest_path):
-                                shutil.move(src_path, dest_path)
-                                asc_files_extracted += 1
-
-
-            return True
-        except Exception as e:
-            logging.error(f"✗ Decompression error: {e}")
-            return False
-    def _load_ign_asc_tiles(self, ign_dir):
-
-        new_tiles_found = 0
-        for dirpath, _, filenames in os.walk(ign_dir):
-            for filename in filenames:
-                # if filename in self.ign_asc_tiles: continue # Plus besoin
-                if filename.lower().endswith('.asc'):
-                    filepath = os.path.join(dirpath, filename)
-                    try:
-                        header = {}
-                        with open(filepath, 'r') as f:
-                            for _ in range(6):
-                                line = f.readline().strip().split()
-                                header[line[0].lower()] = float(line[1])
-                        x_min, y_min, cellsize = header['xllcorner'], header['yllcorner'], header['cellsize']
-                        x_max, y_max = x_min + (header['ncols'] * cellsize), y_min + (header['nrows'] * cellsize)
-
-                        # Calculer les indices de grille (cellules 1km x 1km) couverts par cette tuile
-                        tile_size = 1000 # Par défaut pour IGN
-                        tx_start = int(x_min // tile_size)
-                        ty_start = int(y_min // tile_size)
-                        tx_end = int(x_max // tile_size)
-                        ty_end = int(y_max // tile_size)
-
-                        tile_data = {'path': filepath, 'header': header, 'bounds': {'xmin': x_min, 'ymin': y_min, 'xmax': x_max, 'ymax': y_max}}
-
-                        tile_key = ('ign', filepath)
-                        self.hgt_tile_metadata[tile_key] = tile_data
-
-                        # Ajouter la tuile à downloaded_tiles_info (pour la visualisation)
-                        self.downloaded_tiles_info.add(('ign', filepath, (x_min, y_min, x_max, y_max)))
-                        
-                        # Stocker la référence de cette tuile dans toutes les cellules de grille qu'elle couvre
-                        for tx in range(tx_start, tx_end + 1):
-                            if tx not in self.ign_grid_tiles:
-                                self.ign_grid_tiles[tx] = {}
-                            for ty in range(ty_start, ty_end + 1):
-                                if ty not in self.ign_grid_tiles[tx]:
-                                    self.ign_grid_tiles[tx][ty] = [] # Chaque cellule peut contenir plusieurs tuiles
-                                self.ign_grid_tiles[tx][ty].append(tile_key) # Stocke la clé de tuile, pas l'objet entier
-                        new_tiles_found += 1
-                    except Exception as e: logging.warning(f"Unreadable .asc header {filename}: {e}")
-
-        if not self.ign_grid_tiles: raise MissingDataError(f"Aucune tuile .asc valide n'a pu être chargée depuis {os.path.abspath(ign_dir)}")
 
 
 
@@ -2483,136 +2298,6 @@ class HGTDataManager:
     # NOTE : ancienne version cassée de _ensure_copernicus_tile_metadata_loaded
     # supprimée (utilisait une variable `tile_name` non définie → NameError si
     # appelée, mais elle était écrasée par la 2e définition plus bas → dead code).
-
-    def _load_ign_tile_to_ram(self, tile_key):
-                
-        # tile_key est de la forme ('ign', filepath)
-        with self.elevation_cache_lock:
-            if self.hgt_rasters.get(tile_key) is not None:
-                return True
-            
-            metadata = self.hgt_tile_metadata.get(tile_key)
-            if metadata is None:
-                return False 
-            
-            filepath = metadata['path'] # Pour IGN, le chemin est dans 'path'
-            try:
-                # Lecture des données. pandas.read_csv (parseur C) est ~5-10×
-                # plus rapide que np.loadtxt sur les .asc de 1000×1000 valeurs ;
-                # pandas est déjà une dépendance critique (import différé).
-                import pandas as pd
-                data_arr = pd.read_csv(filepath, sep=r'\s+', skiprows=6,
-                                       header=None, dtype=np.float64).to_numpy()
-                
-                # Gestion du cache LRU
-                self.hgt_rasters.put(tile_key, {
-                    'data': data_arr,
-                    'header': metadata['header'], # Stocker l'en-tête pour le calcul d'élévation
-                    'bounds': metadata['bounds'] # On stocke les bounds aussi ici pour faciliter l'accès
-                })
-
-                # Mise à jour de loaded_in_ram_tiles pour la visualisation
-                bbox = metadata['bounds']
-                self.loaded_in_ram_tiles.add(('ign', tile_key[1], (bbox['xmin'], bbox['ymin'], bbox['xmax'], bbox['ymax'])))
-
-                return True
-            except Exception as e:
-                self.log(f"Erreur chargement tuile IGN {filepath} en RAM: {e}")
-                return False
-    def _get_copernicus_elevation(self, lat, lon):
-        found_tile_key = self._ensure_copernicus_tile_metadata_loaded(lat, lon)
-        if found_tile_key is None:
-            return 0.0 # Tuile non trouvée ou échec du téléchargement/chargement des métadonnées
-
-        # S'assurer que la tuile est chargée en RAM (via le cache LRU)
-        if not self._load_copernicus_tile_to_ram(found_tile_key):
-            return 0.0 # Échec du chargement en RAM, retourner 0.0
-
-        # Récupérer la tuile du cache LRU
-        tile_data = self.hgt_rasters.get(found_tile_key)
-        if tile_data is None: # Ne devrait pas arriver si _load_copernicus_tile_to_ram a retourné True
-            return 0.0
-
-        # Marquer la tuile comme utilisée pour la visualisation KML
-        metadata = self.hgt_tile_metadata.get(found_tile_key)
-        if metadata: 
-            bbox = metadata['bounds']
-            self.used_tiles.add((found_tile_key[0], found_tile_key[1], (bbox.left, bbox.bottom, bbox.right, bbox.top)))
-        
-        # Récupérer l'élévation (logique existante)
-        inv_t = tile_data['inv_transform']
-        col, row = inv_t * (lon, lat)
-        col, row = int(col), int(row)
-        arr = tile_data['data']
-        nodata = tile_data['nodata']
-        
-        if 0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]:
-            val = arr[row, col]
-            return float(val) if val != nodata else 0.0
-        return 0.0
-    def _get_ign_elevation(self, lat, lon):
-        # Transformer thread-local (cf. TransformerPool) : ce chemin tourne dans
-        # les workers de compute_shadow_geotiff, pas de partage d'instance pyproj.
-        x, y = TransformerPool.wgs84_to_lambert().transform(lon, lat)
-        tile_size = 1000
-        tx = int(x // tile_size)
-        ty = int(y // tile_size)
-        
-        # Trouver la clé de tuile IGN dans la grille
-        candidate_tile_keys = self.ign_grid_tiles.get(tx, {}).get(ty, [])
-        found_tile_key = None
-        for tk in candidate_tile_keys:
-            # metadata = self.hgt_tile_metadata.get(tk) # Already `tk` is the key for hgt_tile_metadata
-            # Access metadata directly
-            metadata_ign = self.hgt_tile_metadata.get(tk)
-            if metadata_ign:
-                b = metadata_ign['bounds']
-                if b['xmin'] <= x < b['xmax'] and b['ymin'] <= y < b['ymax']:
-                    found_tile_key = tk
-                    break
-        
-        if found_tile_key is None:
-            return 0.0 # Pas de tuile trouvée pour ces coordonnées
-
-        # S'assurer que la tuile est chargée en RAM (via le cache LRU)
-        if not self._load_ign_tile_to_ram(found_tile_key):
-            return 0.0 # Échec du chargement en RAM, retourner 0.0
-
-        # Récupérer la tuile du cache LRU
-        tile_data = self.hgt_rasters.get(found_tile_key)
-        if tile_data is None: # Ne devrait pas arriver si _load_ign_tile_to_ram a retourné True
-            return 0.0
-
-        # Marquer la tuile comme utilisée pour la visualisation KML
-        # found_tile_key est ('ign', filepath)
-        # We need the full bbox from metadata, not just the dictionary from tile_data
-        metadata_full = self.hgt_tile_metadata.get(found_tile_key)
-        if metadata_full:
-            bbox = metadata_full['bounds']
-            self.used_tiles.add((found_tile_key[0], found_tile_key[1], (bbox['xmin'], bbox['ymin'], bbox['xmax'], bbox['ymax'])))
-        
-        # Récupérer l'élévation (logique existante, adaptée au nouveau format de tile_data)
-        h = tile_data['header']
-        data_arr = tile_data['data']
-
-        col_f = (x - h['xllcorner']) / h['cellsize']
-        # Use bounds stored in tile_data, which came from metadata, for ymax
-        row_f = (tile_data['bounds']['ymax'] - y) / h['cellsize']
-        
-        col, row = int(col_f), int(row_f)
-        
-        if not (0 <= row < h['nrows'] - 1 and 0 <= col < h['ncols'] - 1):
-            return data_arr[row, col] if (0 <= row < h['nrows'] and 0 <= col < h['ncols']) else 0.0
-        
-        if self.interpolation == 'bilinear':
-            x1, y1, x2, y2 = col, row, col + 1, row + 1
-            q11, q12, q21, q22 = data_arr[y1, x1], data_arr[y2, x1], data_arr[y1, x2], data_arr[y2, x2]
-            nodata = h.get('nodata_value', -99999)
-            if any(val == nodata for val in [q11, q12, q21, q22]): return data_arr[row, col] if data_arr[row, col] != nodata else 0.0
-            f_xy1 = (x2 - col_f) * q11 + (col_f - x1) * q21
-            f_xy2 = (x2 - col_f) * q12 + (col_f - x1) * q22
-            return (y2 - row_f) * f_xy1 + (row_f - y1) * f_xy2
-        else: return data_arr[row, col]
     def _get_copernicus_elevations_vec(self, lats, lons):
         if not RASTERIO_AVAILABLE:
             n_pts = int(np.asarray(lats).size)
@@ -2706,123 +2391,6 @@ class HGTDataManager:
             self.cov_missing += n_miss
             self.cov_total += int(elevations.size)
         return elevations
-    
-    def _get_ign_elevations_vec(self, lats, lons):
-        if not PYPROJ_AVAILABLE:
-            return np.zeros_like(lats, dtype=np.float64)
-
-        elevations = np.zeros_like(lats, dtype=np.float64)
-
-        # Transformer thread-local (cf. TransformerPool) — appelé depuis les
-        # workers de compute_shadow_geotiff sans sérialisation.
-        xs, ys = TransformerPool.wgs84_to_lambert().transform(lons, lats)
-        xs = np.array(xs, dtype=np.float64)
-        ys = np.array(ys, dtype=np.float64)
-
-        # 1. Calculer les indices de tuile pour chaque point
-        tile_size = 1000 # Par défaut pour IGN
-        txs = np.floor_divide(xs, tile_size).astype(np.int32)
-        tys = np.floor_divide(ys, tile_size).astype(np.int32)
-
-        # Créer des clés uniques pour les tuiles
-        # Bit-pack tx et ty pour créer une clé 1D unique
-        tile_keys_packed = (txs.astype(np.int64) << 32) | (tys.astype(np.int64) & 0xFFFFFFFF)
-        unique_tile_keys_packed, inverse_indices = np.unique(tile_keys_packed, return_inverse=True)
-        
-        # Reconstruire tx, ty uniques à partir des clés uniques
-        tx_unique = (unique_tile_keys_packed >> 32).astype(np.int32)
-        ty_unique = (unique_tile_keys_packed & 0xFFFFFFFF).astype(np.int32)
-        
-        # Convertir les coordonnées uniques en tuples (tx, ty) pour la compatibilité avec la suite du code
-        # Ces (tx,ty) sont les index de la grille 1km, pas les clés IGN (ign, filepath)
-        unique_grid_tiles = [(tx_unique[k], ty_unique[k]) for k in range(len(unique_tile_keys_packed))]
-
-        # 2. Pour chaque tuile unique de la grille 1km, traiter les tuiles IGN correspondantes
-        for unique_grid_idx, (tx, ty) in enumerate(unique_grid_tiles):
-            # Les ign_grid_tiles stockent les clés réelles des tuiles IGN (ign, filepath)
-            ign_tile_keys_in_grid_cell = self.ign_grid_tiles.get(tx, {}).get(ty, [])
-            
-            mask_for_grid_cell = (inverse_indices == unique_grid_idx)
-            
-            xs_in_grid_cell = xs[mask_for_grid_cell]
-            ys_in_grid_cell = ys[mask_for_grid_cell]
-            
-            if xs_in_grid_cell.size == 0:
-                continue
-
-            # Pour chaque point dans cette cellule de grille, trouver sa tuile IGN spécifique
-            # Nous ne pouvons pas vectoriser cela directement car chaque point pourrait
-            # se trouver dans une tuile IGN différente au sein de la même cellule de grille 1km.
-            # On va donc regrouper par tuile IGN réelle.
-            
-            # Map pour stocker la clé IGN réelle et les indices des points qui lui appartiennent
-            points_by_ign_tile = {} 
-
-            for i, (x_p, y_p) in enumerate(zip(xs_in_grid_cell, ys_in_grid_cell)):
-                found_ign_tile_key = None
-                for tk_ign in ign_tile_keys_in_grid_cell:
-                    metadata_ign = self.hgt_tile_metadata.get(tk_ign)
-                    if metadata_ign:
-                        b = metadata_ign['bounds']
-                        if b['xmin'] <= x_p < b['xmax'] and b['ymin'] <= y_p < b['ymax']:
-                            found_ign_tile_key = tk_ign
-                            break
-                if found_ign_tile_key:
-                    points_by_ign_tile.setdefault(found_ign_tile_key, []).append(i)
-
-            # Maintenant, pour chaque tuile IGN réelle trouvée, charger ses données et extraire les élévations
-            for ign_tile_key, local_indices in points_by_ign_tile.items():
-                # S'assurer que la tuile est chargée en RAM via le cache LRU
-                if not self._load_ign_tile_to_ram(ign_tile_key):
-                    continue # Passer à la tuile suivante si échec de chargement
-                
-                # Récupérer la tuile du cache LRU
-                tile_data = self.hgt_rasters.get(ign_tile_key)
-                if tile_data is None:
-                    continue
-
-                # Marquer la tuile comme utilisée
-                metadata_full = self.hgt_tile_metadata.get(ign_tile_key)
-                if metadata_full:
-                    bbox = metadata_full['bounds']
-                    self.used_tiles.add((ign_tile_key[0], ign_tile_key[1], (bbox['xmin'], bbox['ymin'], bbox['xmax'], bbox['ymax'])))
-                
-                # Extraire les élévations pour les points appartenant à cette tuile IGN
-                h_header = tile_data['header']
-                data_arr = tile_data['data']
-
-                # Points (xs, ys) correspondant aux local_indices
-                xs_local = xs_in_grid_cell[local_indices]
-                ys_local = ys_in_grid_cell[local_indices]
-
-                col_fs = (xs_local - h_header['xllcorner']) / h_header['cellsize']
-                row_fs = (tile_data['bounds']['ymax'] - ys_local) / h_header['cellsize']
-                col_fs = np.asarray(col_fs, dtype=np.float64)
-                row_fs = np.asarray(row_fs, dtype=np.float64)
-
-                nodata = h_header.get('nodata_value', -99999)
-
-                if self.interpolation == 'bilinear':
-                    # -0.5 : indices coins (xllcorner/ymax) → indices centres,
-                    # cf. _bilinear_sample_raster.
-                    vals = _bilinear_sample_raster(data_arr, row_fs - 0.5, col_fs - 0.5,
-                                                    nodata=nodata, fallback=0.0)
-                    original_indices_for_these_points = np.where(mask_for_grid_cell)[0][np.array(local_indices)]
-                    elevations[original_indices_for_these_points] = vals
-                else:
-                    rows_int = row_fs.astype(np.int32)
-                    cols_int = col_fs.astype(np.int32)
-                    h_arr, w_arr = data_arr.shape
-                    valid_indices_in_arr = (rows_int >= 0) & (rows_int < h_arr) & \
-                                           (cols_int >= 0) & (cols_int < w_arr)
-                    if not np.any(valid_indices_in_arr):
-                        continue
-                    vals = data_arr[rows_int[valid_indices_in_arr], cols_int[valid_indices_in_arr]].astype(np.float64)
-                    vals[vals == nodata] = 0.0
-                    original_indices_for_these_points = np.where(mask_for_grid_cell)[0][np.array(local_indices)[valid_indices_in_arr]]
-                    elevations[original_indices_for_these_points] = vals
-            
-        return elevations
     @staticmethod
     def copernicus_tile_filename(lat, lon):
         """Nom de tuile Copernicus pour des coordonnées : coin SW (floor) et
@@ -2849,44 +2417,47 @@ class HGTDataManager:
         
         url = f"{self.COPERNICUS_BASE_URL}/{tile_name}/{filename}"
 
-        # Temp UNIQUE (pid+thread) : plusieurs workers de blocs peuvent tenter
-        # la même tuile en parallèle (cf. WorldCover/LidarManager).
+        # Temp UNIQUE (pid+thread) : une autre instance du programme peut
+        # télécharger la même tuile (cf. WorldCover/LidarManager).
         tmp_path = f"{output_path}.{os.getpid()}.{threading.get_ident()}.part"
-        try:
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-            response = requests.get(url, timeout=30, headers=headers, stream=True)
-            response.raise_for_status()
-            total_size = int(response.headers.get('content-length', 0))
-            block_size = 1024 * 1024  # 1 Mo (8 Kio = trop d'itérations Python)
-            downloaded_size = 0
+        for tentative in range(1, LidarManager.MAX_RETRIES + 1):
+            try:
+                headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+                response = requests.get(url, timeout=30, headers=headers, stream=True)
+                if response.status_code == 404:
+                    # La mer, ou l'un des rares pays non publiés : ce n'est pas
+                    # une panne, inutile d'insister.
+                    self.log(f"Copernicus n'a pas de tuile {filename} : altitude 0 m.")
+                    return False
+                response.raise_for_status()
+                total_size = int(response.headers.get('content-length', 0))
+                block_size = 1024 * 1024  # 1 Mo (8 Kio = trop d'itérations Python)
+                downloaded_size = 0
 
-            # Écriture atomique : .part puis os.replace (kill-safe). Une tuile
-            # présente est toujours complète, jamais tronquée par un Arrêter.
-            with open(tmp_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=block_size):
-                    f.write(chunk)
-                    downloaded_size += len(chunk)
-                    if self.progress_callback and total_size > 0:
-                        progress = (55 + (downloaded_size / total_size) * 0.05) # De 55% à 60%
-                        self.progress_callback(progress, f"DL Copernicus {filename}: {progress:.1f}%")
-            # Valider AVANT publication (page d'erreur S3 ou tronquage : jamais
-            # en cache sous un nom « valide »).
-            with rasterio.open(tmp_path) as _ds:
-                if _ds.width <= 0 or _ds.height <= 0:
-                    raise IOError("GeoTIFF Copernicus vide")
-            os.replace(tmp_path, output_path)
+                # Écriture atomique : .part puis os.replace (kill-safe). Une tuile
+                # présente est toujours complète, jamais tronquée par un Arrêter.
+                with open(tmp_path, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=block_size):
+                        f.write(chunk)
+                        downloaded_size += len(chunk)
+                        if self.progress_callback and total_size > 0:
+                            fait = downloaded_size / total_size
+                            self.progress_callback(55 + 5 * fait, f"DL Copernicus {filename}: {fait:.0%}")
+                # Valider AVANT publication (page d'erreur S3 ou tronquage : jamais
+                # en cache sous un nom « valide »).
+                with rasterio.open(tmp_path) as _ds:
+                    if _ds.width <= 0 or _ds.height <= 0:
+                        raise IOError("GeoTIFF Copernicus vide")
+                os.replace(tmp_path, output_path)
+                return True
 
-            # Ajouter la tuile à downloaded_tiles_info ici, mais sans charger en RAM
-            # Le _scan_copernicus_tiles au début du processus s'occupe de ça.
-            # On pourrait le faire ici si on voulait une mise à jour immédiate
-            # de downloaded_tiles_info, mais pour l'instant, c'est géré par le scan initial.
-            return True
-
-        except Exception as e:
-            logging.error(f"Copernicus download error: {e}")
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            return False
+            except Exception as e:
+                logging.error(f"Copernicus download error ({tentative}/{LidarManager.MAX_RETRIES}): {e}")
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                if tentative < LidarManager.MAX_RETRIES:
+                    time.sleep(tentative)
+        return False
 
     def _ensure_copernicus_tile_metadata_loaded(self, lat, lon):
         tile_filename = self.copernicus_tile_filename(lat, lon)
@@ -2898,12 +2469,14 @@ class HGTDataManager:
         
         # Si non, la tuile est-elle sur le disque?
         filepath = os.path.join(self.hgt_dir, tile_filename)
-        if not os.path.exists(filepath):
-            # Non, essayer de la télécharger
-            if not self._download_copernicus_tile(lat, lon):
-    
-                return None
-        
+        with self._verrou_dalles:
+            if not os.path.exists(filepath):
+                # Non, essayer de la télécharger, une fois par calcul
+                if (tile_filename in self.missing_tiles
+                        or not self._download_copernicus_tile(lat, lon)):
+                    self.missing_tiles.add(tile_filename)
+                    return None
+
         # Maintenant, la tuile doit être sur le disque, charger ses métadonnées
         try:
             with rasterio.open(filepath) as ds:
@@ -2914,36 +2487,10 @@ class HGTDataManager:
                     'inv_transform': ~ds.transform,
                     'nodata': ds.nodata if ds.nodata is not None else -9999
                 }
-            bbox = self.hgt_tile_metadata[tile_key]['bounds']
-            self.downloaded_tiles_info.add(('copernicus', tile_filename, (bbox.left, bbox.bottom, bbox.right, bbox.top)))
-
             return tile_key
         except Exception as e:
             self.log(f"Impossible de lire les métadonnées de la tuile Copernicus {filepath} après téléchargement: {e}")
             return None
-    def get_elevation(self, lat, lon):
-        # Utiliser une quantification entière pour la clé de cache afin d'éviter les appels coûteux à round()
-        cache_key = (_q_coord_int(lat), _q_coord_int(lon), self.source, self.interpolation)
-        with self.elevation_cache_lock:
-            if cache_key in self.elevation_cache:
-                return self.elevation_cache[cache_key]
-
-        elev = 0.0
-        if self.source == 'copernicus': elev = self._get_copernicus_elevation(lat, lon) or 0.0
-        elif self.source.startswith('ign_'): elev = self._get_ign_elevation(lat, lon) or 0.0
-        elif self.srtm_data:
-            elev = self.srtm_data.get_elevation(lat, lon) or 0.0
-            # Si la tuile SRTM1 a été utilisée, elle est considérée comme "chargée en RAM".
-            # floor, pas int() : le nom de tuile est le coin SW (int() tronque
-            # vers 0 et désigne la mauvaise tuile pour lat/lon négatifs).
-            lat_int, lon_int = math.floor(lat), math.floor(lon)
-            tile_name = f"{ 'N' if lat_int >= 0 else 'S' }{abs(lat_int):02d}{ 'E' if lon_int >= 0 else 'W' }{abs(lon_int):03d}.hgt"
-            bbox_srtm = (float(lon_int), float(lat_int), float(lon_int + 1), float(lat_int + 1))
-            self.loaded_in_ram_tiles.add(('srtm1', tile_name, bbox_srtm))
-
-        with self.elevation_cache_lock:
-            self.elevation_cache[cache_key] = elev
-        return elev
 
 def adaptive_distances(max_dist, initial_step=5.0):
     # Chaque zone est bornée à max_dist : sans ce min(), un max_dist < 300
@@ -3216,17 +2763,21 @@ def simulatehike(gpxobj, startdt, hgtmanager, localtz, direction, shadowmode,
         # d'échantillonnage du MNT. On la mesure sur une sécante de `window_m`
         # mètres (idée reprise de colorer_pente : lissage EN DISTANCE,
         # insensible à la densité variable des points GPS).
-        # Mode pente : fenêtre = analysis_resolution (choix utilisateur).
         # Mode ombre : fenêtre = résolution du MNT. En dessous de la taille de
         # cellule, la « pente » n'est que du bruit d'interpolation : sur SRTM
-        # 30 m elle dépassait ±75 % par endroits et, via le plancher Tobler
+        # elle dépassait ±75 % par endroits et, via le plancher Tobler
         # 0,1 m/s, gonflait la durée du run témoin de 0:45 à 1:27. (En LiDAR
         # 0,5 m la fenêtre dégénère en sécante i-1/i+1, quasi point-à-point :
         # cohérent, la donnée y est fiable à cette échelle.)
-        if compute_shadows:
-            window_m = float(getattr(hgtmanager, "resolution", 0.0) or 0.0)
-        else:
-            window_m = float(getattr(hgtmanager, "analysis_resolution", 0.0) or 0.0)
+        # Mode pente : analysis_resolution (choix utilisateur), pour la même
+        # raison jamais en dessous de la résolution du MNT.
+        window_m = float(getattr(hgtmanager, "resolution", 0.0) or 0.0)
+        if not compute_shadows:
+            demandee = float(getattr(hgtmanager, "analysis_resolution", 0.0) or 0.0)
+            if demandee < window_m:
+                logfunc(f"Pente mesurée sur {window_m:g} m et non {demandee:g} m : "
+                        f"c'est la maille de cette source d'altitude.")
+            window_m = max(window_m, demandee)
         if window_m > 0.0:
             # Pipeline de colorer_pente (les deux étapes, fenêtre EN DISTANCE,
             # insensible à la densité des points GPS) :
@@ -4140,82 +3691,19 @@ def create_kml_file(original_path, processed_data, passage_interval_min=0, local
 
 
     if visualize_tiles and hgt_manager:
-            # Définition des styles pour les tuiles
-            tile_style_used_green = simplekml.Style()
-            tile_style_used_green.linestyle.color = simplekml.Color.green
-            tile_style_used_green.linestyle.width = 3
-            tile_style_used_green.polystyle.color = simplekml.Color.changealphaint(50, simplekml.Color.green) # Vert avec transparence
-    
-            tile_style_loaded_blue = simplekml.Style() # Nouveau style pour "chargées en RAM"
-            tile_style_loaded_blue.linestyle.color = simplekml.Color.blue
-            tile_style_loaded_blue.linestyle.width = 2
-            tile_style_loaded_blue.polystyle.color = simplekml.Color.changealphaint(100, simplekml.Color.blue) # Bleu plus opaque (avant 40)
-    
-            tile_style_downloaded_light_blue = simplekml.Style() # Nouveau style pour "présentes sur disque"
-            tile_style_downloaded_light_blue.linestyle.color = simplekml.Color.yellow
-            tile_style_downloaded_light_blue.linestyle.width = 1
-            tile_style_downloaded_light_blue.polystyle.color = simplekml.Color.changealphaint(50, simplekml.Color.yellow) # Jaune avec transparence
-    
-    
-            # Début du bloc de visualisation des tuiles
-    
-            
-            # Transformation inverse pour les tuiles Lambert93 vers WGS84
-            inv_transformer_ign = None # Initialiser ici pour le scope
-            # Vérifier si des tuiles IGN ou LiDAR sont présentes pour initialiser le transformer si nécessaire
-            # OU s'il y a des tuiles LiDAR/IGN dans downloaded_tiles_info et qu'on les visualise.
-            # Assurer que inv_transformer_ign est toujours initialisé si LiDAR ou IGN est actif comme source principale,
-            # OU s'il y a des tuiles LiDAR/IGN dans downloaded_tiles_info et qu'on les visualise.
-            if hgt_manager.source == 'ign_lidar_hd' or hgt_manager.source.startswith('ign_'):
-                inv_transformer_ign = TransformerPool.lambert_to_wgs84()
-            elif any(item[0] == 'ign' or item[0] == 'lidar' for item in hgt_manager.downloaded_tiles_info):
-                inv_transformer_ign = TransformerPool.lambert_to_wgs84()
-            # else: inv_transformer_ign reste None, c'est ce qu'on veut s'il n'y a pas de tuiles IGN/LiDAR
-    
-            for item in sorted(hgt_manager.downloaded_tiles_info, key=lambda x: x[0] + str(x[1])):
-                source_type, tile_identifier, bbox_info = item
-                
-                lon_min, lat_min, lon_max, lat_max = None, None, None, None
-                name = ""
-    
-                if source_type in ['srtm1', 'copernicus']:
-                    name = os.path.basename(tile_identifier)
-                    lon_min, lat_min, lon_max, lat_max = bbox_info
-                elif source_type == 'lidar':
-                    # bbox_info est déjà en Lambert93 (x0, y0, xmax, ymax)
-                    name = f"LIDAR_{item[1][0]}_{item[1][1]}"
-                    x_min, y_min, x_max, y_max = bbox_info
-                    if inv_transformer_ign: # Utiliser le même transformer que pour IGN car les deux sont en Lambert93
-                        lon_min, lat_min = inv_transformer_ign.transform(x_min, y_min)
-                        lon_max, lat_max = inv_transformer_ign.transform(x_max, y_max)
-    
-                    else:
-                        logging.warning(f"IGN/LiDAR transformer not initialised for LiDAR tile {name}. Tile not shown.")
-                        continue # Passer à la tuile suivante si la transformation ne peut pas être faite
-                elif source_type == 'ign':
-                    name = os.path.basename(tile_identifier)
-                    # bbox_info est un tuple (xmin, ymin, xmax, ymax) en Lambert93
-                    x_min, y_min, x_max, y_max = bbox_info
-                    
-                    # Transformation Lambert93 vers WGS84
-                    if inv_transformer_ign:
-                        lon_min, lat_min = inv_transformer_ign.transform(x_min, y_min)
-                        lon_max, lat_max = inv_transformer_ign.transform(x_max, y_max)
-                    else:
-                        logging.warning("IGN transformer not initialised for IGN tiles.")
-                
-                if lon_min is not None and lat_min is not None and lon_max is not None and lat_max is not None:
-                    pol = kml.newpolygon(name=name)
-                    # Fermer le polygone en répétant le premier point à la fin
-                    pol.outerboundaryis = [(lon_min, lat_min), (lon_max, lat_min), (lon_max, lat_max), (lon_min, lat_max), (lon_min, lat_min)]
-                    
-                    # Choisir le style en fonction de l'utilisation
-                    if item in hgt_manager.used_tiles:
-                        pol.style = tile_style_used_green
-                    elif item in hgt_manager.loaded_in_ram_tiles:
-                        pol.style = tile_style_loaded_blue
-                    else:
-                        pol.style = tile_style_downloaded_light_blue
+        styles_tuiles = {}
+        for etat, couleur, largeur, opacite in (
+                ('utilisee', simplekml.Color.green, 3, 50),
+                ('chargee', simplekml.Color.blue, 2, 100),
+                ('telechargee', simplekml.Color.yellow, 1, 50)):
+            styles_tuiles[etat] = simplekml.Style()
+            styles_tuiles[etat].linestyle.color = couleur
+            styles_tuiles[etat].linestyle.width = largeur
+            styles_tuiles[etat].polystyle.color = simplekml.Color.changealphaint(opacite, couleur)
+        for nom, etat, contour in hgt_manager.tuiles_a_dessiner():
+            pol = kml.newpolygon(name=nom)
+            pol.outerboundaryis = contour
+            pol.style = styles_tuiles[etat]
 
     if visualize_sun_rays and processed_data:
         try:
@@ -4422,6 +3910,10 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
         if analysis_type == 'pente':
             generate_shadow_map = False
         want_shadow_data = compute_shadows or generate_shadow_map
+        # Le LiDAR HD porte ses arbres lui-même (MNH) : l'option passe donc par
+        # le mode, pas seulement par l'absence de WorldCover.
+        if args.no_vegetation_shadow:
+            shadow_mode = 'relief'
 
         veg_manager = None
         # Le LiDAR HD inclut déjà la végétation (MNH), donc on n'active le
@@ -4430,7 +3922,7 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
         # ray-tracing : construire le manager pouvait déclencher un scan et
         # surtout un téléchargement WorldCover (~1 Go/tuile) pour rien.
         if (want_shadow_data and dem_source != 'ign_lidar_hd'
-                and shadow_mode != 'relief' and not args.no_vegetation_shadow):
+                and shadow_mode != 'relief'):
 
             veg_manager = VegetationManager(args.vegetation_dir, not args.no_download_vegetation, progress_callback=progress_callback)
 
@@ -4472,12 +3964,15 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
             # le download d'archive départementale RGE ALTI/BD ALTI (endpoint
             # mort depuis la migration IGN vers cartes.gouv.fr).
             hgt_manager.use_geopf_point_alti = True
+            hgt_manager.resolution = 1.0
             log_func("Mode pente : altitude MNT via l'API RGE ALTI 1 m "
                      "(Géoplateforme, points), sans téléchargement de tuile.")
         elif hgt_manager.source == 'ign_lidar_hd':
             if want_shadow_data:
                 with log_phase("Préchargement tuiles LiDAR (corridor solaire)", log_func):
-                    hgt_manager.prepare_lidar_data(points, start_dt_naive)
+                    hgt_manager.prepare_lidar_data(
+                        points, local_tz_for_trace.localize(start_dt_naive),
+                        couches=('mnt',) if shadow_mode == 'relief' else ('mnt', 'mnh'))
             else:
                 # Pente seule : pas de préchargement du corridor solaire ; les
                 # tuiles MNT sous la trace seront lazy-chargées par le calcul.
@@ -4486,17 +3981,8 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
         elif hgt_manager.wms_dem is not None:
             # RGE ALTI / BD ALTI en ombre : MNT via tuiles WMS paresseuses
             # (aucune archive à télécharger, endpoint .7z mort). Rien à préparer.
-            log_func("Ombre RGE ALTI/BD ALTI : MNT via WMS Géoplateforme "
-                     "(couche ELEVATION.ELEVATIONGRIDCOVERAGE, tuiles à la demande).")
-        elif hgt_manager.source.startswith('ign_'):
-             # Logique département pour BD ALTI...
-            department = get_department_from_coords(points[0].latitude, points[0].longitude)
-            if department:
-                if hgt_manager.source == 'ign_bdalti_25m': hgt_manager.prepare_bdalti_data(department)
-                elif hgt_manager.source == 'ign_rgealti_5m': hgt_manager.prepare_rgealti_data(department)
-            else:
-                log_func("⚠ Department not found. Cannot determine the department for IGN Alti sources.")
-                return
+            log_func(f"{HGTDataManager.SOURCES[hgt_manager.source]['name']} : dalles de 1 km "
+                     f"du WMS Géoplateforme, téléchargées à la demande.")
 
         results, first_output_path = [], None
         directions_to_run = [("Sens Horaire", "CW"), ("Sens Anti-Horaire", "CCW")] if direction == 'both' else [(direction, direction.upper())]
@@ -4519,16 +4005,6 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
             
             if not data: continue
             
-            # AJOUT: Synchroniser hgt_manager.used_tiles pour les tuiles LiDAR après le ray-tracing
-            if hgt_manager.source == 'ign_lidar_hd':
-                tile_size = 1000
-                for tx, ty in hgt_manager.lidar_manager.used_tiles:
-                    x0 = tx * tile_size
-                    y0 = ty * tile_size
-                    hgt_manager.used_tiles.add(('lidar', (tx, ty), (x0, y0, x0 + tile_size, y0 + tile_size)))
-
-
-
             formatted_date = datetime.strptime(date_str, "%d/%m/%Y").strftime("%Y-%m-%d")
             formatted_time = time_str.replace(":", "h")
             
@@ -4647,14 +4123,16 @@ def run_gui_process(file_path, date_str, time_str, dem_source, analysis_resoluti
             results.append(row)
 
         if results:
-            import pandas as pd  # import différé (charge ~0.75 s)
-            df = pd.DataFrame(results)
             # Append assumé NON atomique : journal cumulatif de quelques
             # centaines d'octets par run ; au pire un kill en plein append
             # tronque la DERNIÈRE ligne sans toucher l'historique. Les vrais
             # livrables (GeoTIFF/KMZ/MBTiles/KML) sont publiés .part+replace.
             output_is_empty = not os.path.exists(output_default) or os.stat(output_default).st_size == 0
-            df.to_csv(output_default, mode='a', header=output_is_empty, index=False, encoding='utf-8')
+            with open(output_default, 'a', newline='', encoding='utf-8') as f:
+                sortie = csv.DictWriter(f, fieldnames=list(results[0]), lineterminator=os.linesep)
+                if output_is_empty:
+                    sortie.writeheader()
+                sortie.writerows(results)
             
             if open_gpx_after_calc and first_output_path and os.path.exists(first_output_path):
                 log_func(f"✓ Processing complete. Opening {first_output_path}")
@@ -5093,9 +4571,7 @@ def main_serve_gui(args, options):
 
     # Données statiques du formulaire.
     DEM_SOURCES = [
-        {"key": k,
-         "label": f"{info['name']} ({info['resolution']} m)",
-         "coverage": info['coverage']}
+        {"key": k, "label": f"{info['name']} ({info['resolution']} m)"}
         for k, info in HGTDataManager.SOURCES.items()
     ]
 
@@ -5739,8 +5215,11 @@ def main():
     parser.add_argument('--version', action='version',
                         version=f'gpxsolar {VERSION} ({VERSION_DATE})')
     parser.add_argument('--output', default='analyse_solaire.csv', help='Output CSV file')
-    parser.add_argument('--hgt-dir', default='HGT', help='Directory for HGT files (for SRTM/Copernicus)')
-    parser.add_argument('--dem-source', default='srtm1', choices=list(HGTDataManager.SOURCES.keys()), help='Default DEM source')
+    parser.add_argument('--hgt-dir', default='HGT', help='Directory for elevation tiles (SRTM and Copernicus)')
+    parser.add_argument('--dem-source', default='copernicus', choices=list(HGTDataManager.SOURCES.keys()),
+                        help='Elevation source (default: copernicus, 30 m, worldwide).\n'
+                             'srtm1 is 30 m in the United States only, 90 m elsewhere.\n'
+                             'In France, ign_rgealti_5m is more accurate.')
     # 'cubic' retiré des choices : accepté mais jamais implémenté (retombait
     # silencieusement sur nearest).
     parser.add_argument('--interpolation', default='bilinear', choices=['nearest', 'bilinear'], help='Interpolation method')

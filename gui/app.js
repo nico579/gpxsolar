@@ -10,6 +10,12 @@ const I18N = {
   fr: {
     "btn.run":"▶ Lancer le calcul", "btn.stop":"■ Arrêter", "btn.hist":"⏱ Historique",
     "sec.file":"Fichier GPX & date", "sec.dem":"Modèle de données d'altitude (DEM)",
+    "hint.dem":"En France, préférez IGN RGEALTI (5 m), plus précis. Ailleurs, Copernicus.",
+    "dem.copernicus":"Monde entier, un point tous les 30 m",
+    "dem.srtm1":"Monde entre 60°N et 56°S, un point tous les 90 m (30 m aux États-Unis)",
+    "dem.ign_bdalti_25m":"France, un point tous les 25 m",
+    "dem.ign_rgealti_5m":"France, un point tous les 5 m",
+    "dem.ign_lidar_hd":"France, un point tous les 50 cm, arbres compris. Dalles lourdes à télécharger",
     "sec.params":"Options de simulation", "sec.out":"Sorties & visualisations", "sec.legend":"Légendes",
     "sec.modes":"Modes",
     "f.gpx":"Fichier GPX", "f.date":"Date de départ", "f.time":"Heure",
@@ -57,6 +63,12 @@ const I18N = {
   en: {
     "btn.run":"▶ Run", "btn.stop":"■ Stop", "btn.hist":"⏱ History",
     "sec.file":"GPX file & date", "sec.dem":"Elevation model (DEM)",
+    "hint.dem":"In France, prefer IGN RGEALTI (5 m), which is more accurate. Elsewhere, Copernicus.",
+    "dem.copernicus":"Worldwide, one point every 30 m",
+    "dem.srtm1":"World between 60°N and 56°S, one point every 90 m (30 m in the United States)",
+    "dem.ign_bdalti_25m":"France, one point every 25 m",
+    "dem.ign_rgealti_5m":"France, one point every 5 m",
+    "dem.ign_lidar_hd":"France, one point every 50 cm, trees included. Large tiles to download",
     "sec.params":"Simulation options", "sec.out":"Outputs & visualisations", "sec.legend":"Legends",
     "sec.modes":"Modes",
     "f.gpx":"GPX file", "f.date":"Start date", "f.time":"Time",
@@ -198,7 +210,8 @@ function buildDemSources(sources) {
     const lab = document.createElement('label');
     lab.setAttribute('for', id);
     lab.textContent = s.label;
-    lab.title = s.coverage || '';
+    lab.dataset.i18nTitle = 'dem.' + s.key;   // re-traduit au toggle
+    lab.title = t('dem.' + s.key);
     seg.appendChild(inp); seg.appendChild(lab);
   });
   c.appendChild(seg);

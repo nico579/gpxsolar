@@ -25,7 +25,6 @@ from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_submodules,
     collect_dynamic_libs,
-    collect_all,
 )
 
 ONEFILE = False
@@ -99,21 +98,8 @@ try:
 except Exception:
     pass
 
-# ── pandas ────────────────────────────────────────────────────────────────────
-hiddenimports += [
-    "pandas._libs.tslibs.np_datetime",
-    "pandas._libs.tslibs.nattype",
-]
-
 # ── gpxpy ─────────────────────────────────────────────────────────────────────
 hiddenimports += ["gpxpy.geo", "gpxpy.parser"]
-
-# ── py7zr (lazy) ──────────────────────────────────────────────────────────────
-try:
-    d, b, h = collect_all("py7zr")
-    datas += d; binaries += b; hiddenimports += h
-except Exception:
-    pass
 
 # ── PIL ───────────────────────────────────────────────────────────────────────
 hiddenimports += ["PIL.Image", "PIL.PngImagePlugin", "PIL.JpegImagePlugin"]

@@ -38,7 +38,7 @@ un récapitulatif CSV.
   *soleil* / *ombre* en simulant la position du soleil (azimut + hauteur via
   `pysolar`) et en projetant un rayon contre le relief et la canopée.
 - **Ombres de relief** depuis un MNT, avec plusieurs sources d'altitude au choix :
-  - **SRTM1 / Copernicus DEM** — mondial, basse/moyenne résolution
+  - **Copernicus DEM 30 m** (par défaut) et **SRTM 90 m** (30 m aux États-Unis) — mondial
   - **IGN BD ALTI 25 m** — France, moyenne résolution
   - **IGN RGE ALTI 5 m** — France, haute résolution
   - **IGN LiDAR HD 0.5 m** — France, très haute résolution (MNT, MNS, MNH)
@@ -48,8 +48,9 @@ un récapitulatif CSV.
   la trace selon l'inclinaison calculée depuis le MNT, jamais depuis l'altitude
   GPX (peu fiable, le GPS bugue souvent). Pour les sources France, il interroge
   l'API de points d'altitude IGN RGE ALTI 1 m, donc sans téléchargement de tuile.
-  La *résolution d'analyse* fixe la fenêtre de lissage de la pente, et les
-  flèches de sens de parcours sont optionnelles (`--show-slope-arrows`).
+  La *résolution d'analyse* fixe la fenêtre de lissage de la pente (au moins la
+  maille du MNT : 30 m avec Copernicus, 90 m avec SRTM), et les flèches de sens
+  de parcours sont optionnelles (`--show-slope-arrows`).
 - **Sorties** : KMZ colorisé (Google Earth), overlay **MBTiles** + trace **KML**
   pour les apps GPS smartphone (Locus Map, OsmAnd…), et CSV agrégé. Option de
   points de passage horodatés tout au long du parcours.
@@ -74,7 +75,7 @@ Deux façons d'utiliser gpxsolar :
 
 Au premier lancement, le script crée `~/.gpxsolar/venv` et y installe ses
 dépendances (numpy, pyproj, rasterio, shapely, pysolar, pystray, simplekml,
-timezonefinder, gpxpy, pandas…), aux versions exactes et avec les empreintes
+timezonefinder, gpxpy…), aux versions exactes et avec les empreintes
 SHA-256 du fichier `requirements.txt`. Quelques centaines de Mo, **une seule fois**.
 
 #### Windows 10+
@@ -241,8 +242,8 @@ pesait à elle seule plus de la moitié du programme.
 Puis dans la page :
 1. Choisissez un fichier **GPX** (le bouton « … » parcourt vos dossiers).
 2. Sélectionnez **date** et **heure de départ**.
-3. Choisissez une **source d'altitude** : SRTM/Copernicus (mondial), IGN ALTI
-   (France), IGN LiDAR HD (France, MNT/MNS/MNH).
+3. Choisissez une **source d'altitude** : en France, IGN RGE ALTI, plus précis
+   (ou IGN LiDAR HD, MNT/MNS/MNH) ; ailleurs, Copernicus, le choix par défaut.
 4. Choisissez le **type d'analyse** (soleil/ombre, ou coloration de pente) et
    réglez les options (type d'ombre, végétation, résolution d'analyse).
 5. **Lancez le calcul** → KML/KMZ + CSV.
@@ -365,7 +366,7 @@ Principales options (liste complète : `gpxsolar.exe --help`) :
 ```
 --gpx CHEMIN                     # fichier GPX (déclenche le mode ligne de commande)
 --date JJ/MM/AAAA --time HH:MM   # date et heure de départ
---dem-source {srtm1,copernicus,ign_bdalti_25m,ign_rgealti_5m,ign_lidar_hd}
+--dem-source {copernicus,srtm1,ign_bdalti_25m,ign_rgealti_5m,ign_lidar_hd}  # défaut: copernicus
 --analysis-type {ombre_soleil,pente}  # analyse : soleil/ombre (défaut) ou pente
 --shadow-mode {relief,vegetation,both}      # type d'ombre (défaut: both)
 --direction {CW,CCW,both}        # sens de parcours simulé (défaut: both)
@@ -398,7 +399,7 @@ portée balaie le versant à mesure que le soleil tourne.
 ### Interface graphique
 
 Formulaire dans le navigateur : choix du GPX, date et heure de départ, source d'altitude
-(SRTM / Copernicus / IGN ALTI / IGN LiDAR HD), type d'analyse (soleil/ombre ou
+(Copernicus / SRTM / IGN ALTI / IGN LiDAR HD), type d'analyse (soleil/ombre ou
 pente), type d'ombre et options. En mode pente, les champs liés à l'ombre sont masqués.
 
 | Analyse soleil / ombre | Analyse de pente (depuis MNT) |
@@ -444,5 +445,5 @@ Données et outils :
 - **IGN** — BD ALTI, RGE ALTI, LiDAR HD (licence Etalab 2.0)
 - **NASA / USGS** — SRTM ; **Copernicus** — DEM GLO-30
 - **ESA WorldCover** — couverture du sol / végétation
-- Bibliothèques : pysolar, pyproj, rasterio, shapely, numpy, pandas, gpxpy,
+- Bibliothèques : pysolar, pyproj, rasterio, shapely, numpy, gpxpy,
   simplekml, timezonefinder, pystray, Pillow, numba, nico579-commons.

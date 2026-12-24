@@ -154,6 +154,12 @@ jobs:
         # web_bridge.js et les routes du serveur.
         run: python test_serve_web.py
 
+      - name: Sources d'altitude (test_sources.py)
+        # Lecture de chaque source sur des dalles fabriquées, serveurs en
+        # panne, préchargement LiDAR, fenêtre de pente, CSV. Hors ligne : les
+        # vrais serveurs sont l'affaire de smoke.yml.
+        run: python test_sources.py
+
   # La page elle-même, dans un vrai Chromium piloté par Playwright : gpxsolar
   # lancé depuis les sources, sans navigateur ni icône, et ses gestes réels
   # (langue, panneau Réglages commun, aide, historique, parcours des fichiers).
